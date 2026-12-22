@@ -1,0 +1,28 @@
+{
+  "id": "./",
+  "name": "X Y War",
+  "short_name": "X Y War",
+  "description": "Retro pixel-art arena shooter: 12 wild weapons, 4 heroes, boss waves and upgrades.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#05060b",
+  "theme_color": "#05060b",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
