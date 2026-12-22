@@ -2,6 +2,8 @@ import type {
   CharacterDef,
   CharacterId,
   Rarity,
+  StageDef,
+  StageId,
   UpgradeDef,
   WeaponDef,
   WeaponId,
@@ -90,6 +92,54 @@ export const WEAPONS: WeaponDef[] = [
     color: "#a35cff", glow: "#f0d9ff", rate: 1.7, damage: 14, ammo: 6, heat: 0,
     recoil: 4, shake: 2, dk: "void", speed: 115,
   },
+  {
+    id: "hammer", slot: 13, name: "Gravity Hammer", rarity: "rare", tag: "SHOCKWAVE",
+    desc: "Heavy slam that knocks crowds back and shatters front shields.",
+    color: "#ff8c3d", glow: "#ffd9a8", rate: 0.72, damage: 8.5, ammo: 0, heat: 0.15,
+    recoil: 0, shake: 3, dk: "shock", speed: 0,
+  },
+  {
+    id: "disc", slot: 14, name: "Boomerang Disc", rarity: "rare", tag: "RETURN PATH",
+    desc: "Neon blade flies out and curves back, cutting on both passes.",
+    color: "#4fe0ff", glow: "#e6fbff", rate: 0.6, damage: 4.2, ammo: 34, heat: 0,
+    recoil: 1.5, shake: 0.4, dk: "saw", speed: 205,
+  },
+  {
+    id: "mortar", slot: 15, name: "Cluster Mortar", rarity: "epic", tag: "ARC x5",
+    desc: "Arcing shell that bursts into five bouncing mini-grenades.",
+    color: "#d9ff5c", glow: "#f6ffc2", rate: 1.05, damage: 7, ammo: 18, heat: 0,
+    recoil: 4, shake: 2.4, dk: "explosive", speed: 165,
+  },
+  {
+    id: "mirror", slot: 16, name: "Mirror Beam", rarity: "epic", tag: "RICOCHET x3",
+    desc: "Laser that ricochets off arena walls up to three times.",
+    color: "#7dfcff", glow: "#ffffff", rate: 0.55, damage: 5.5, ammo: 46, heat: 0,
+    recoil: 2, shake: 0.7, dk: "beam", speed: 265,
+  },
+  {
+    id: "acid", slot: 17, name: "Acid Sprayer", rarity: "epic", tag: "CORRODE",
+    desc: "Corrosive slime that leaves sizzling puddles shredding armor.",
+    color: "#a8ff3d", glow: "#eaffb8", rate: 0.055, damage: 0.62, ammo: 150, heat: 0,
+    recoil: 0.5, shake: 0, dk: "acid", speed: 148,
+  },
+  {
+    id: "tesla", slot: 18, name: "Tesla Coil Turret", rarity: "legendary", tag: "DEPLOY x2",
+    desc: "Drops an auto-zapping coil. Max two active on the field.",
+    color: "#9d7dff", glow: "#e8e0ff", rate: 1.4, damage: 4.5, ammo: 10, heat: 0,
+    recoil: 1, shake: 0.8, dk: "lightning", speed: 0,
+  },
+  {
+    id: "bow", slot: 19, name: "Singularity Bow", rarity: "legendary", tag: "HOMING BURST",
+    desc: "Quick-charge arrow that bursts into homing star-shards.",
+    color: "#ffd166", glow: "#fff4cf", rate: 0.5, damage: 7.5, ammo: 22, heat: 0,
+    recoil: 1.5, shake: 0.9, dk: "plasma", speed: 0,
+  },
+  {
+    id: "orbital", slot: 20, name: "X-Y Orbital Strike", rarity: "legendary", tag: "CROSS BEAM",
+    desc: "Paints a target, then calls down massive crossed X and Y beams.",
+    color: "#ff4fd8", glow: "#eaffff", rate: 3.2, damage: 26, ammo: 5, heat: 0,
+    recoil: 3, shake: 6, dk: "beam", speed: 0,
+  },
 ];
 
 export const WEAPON_BY_ID = Object.fromEntries(
@@ -125,11 +175,90 @@ export const CHARACTER_LIST: CharacterDef[] = [
     hp: 85, shield: 10, speed: 88, crit: 0.2, cooldown: 9,
     palette: { m: "#b48cff", d: "#3b2470", a: "#e8dcff", v: "#7dffcf", y: "#ffffff" },
   },
+  {
+    id: "titan", name: "TITAN", role: "BRAWLER",
+    perk: "Heavy armor: -25% damage taken, +30% melee & shockwave damage.",
+    ability: "GROUND SLAM", abilityDesc: "Leap and slam a shockwave that stuns foes and clears nearby bullets.",
+    hp: 165, shield: 15, speed: 66, crit: 0.05, cooldown: 8,
+    palette: { m: "#ff9a4d", d: "#6e4a1f", a: "#ffe6c4", v: "#ffe14a", y: "#ffd34d" },
+  },
+  {
+    id: "nova", name: "NOVA", role: "CHRONO",
+    perk: "Faster ability cooldowns and +8% move speed.",
+    ability: "TIME FIELD", abilityDesc: "Dome slows enemies and their bullets inside it for 3.5 seconds.",
+    hp: 95, shield: 30, speed: 78, crit: 0.08, cooldown: 10,
+    palette: { m: "#4fd8ff", d: "#1f5f8f", a: "#dff8ff", v: "#c06bff", y: "#ffffff" },
+  },
+  {
+    id: "viper", name: "VIPER", role: "ALCHEMIST",
+    perk: "Immune to toxic & burn hazards. Crits apply poison.",
+    ability: "BIO-BURST", abilityDesc: "Toxic nova that poisons and weakens nearby enemies.",
+    hp: 105, shield: 20, speed: 76, crit: 0.12, cooldown: 7,
+    palette: { m: "#7dff5c", d: "#2a6b24", a: "#eaffd8", v: "#a8ff3d", y: "#d9ff5c" },
+  },
+  {
+    id: "aegis", name: "AEGIS", role: "ENGINEER",
+    perk: "Large pickup magnet. +20% drone & turret damage.",
+    ability: "BARRIER WALL", abilityDesc: "Energy wall blocks enemy shots while your shots pass through.",
+    hp: 115, shield: 35, speed: 70, crit: 0.05, cooldown: 11,
+    palette: { m: "#ffd34d", d: "#8a6b1f", a: "#fff6d0", v: "#4fa8ff", y: "#ffe14a" },
+  },
 ];
+
+export const WAVES_PER_STAGE = 5;
 
 export const CHARACTERS = Object.fromEntries(
   CHARACTER_LIST.map((c) => [c.id, c]),
 ) as Record<CharacterId, CharacterDef>;
+
+export const STAGES: StageDef[] = [
+  {
+    id: "foundry", name: "NEON FOUNDRY", sub: "CYBER-INDUSTRIAL GRID",
+    bossName: "IRON WARDEN",
+    hazard: ["barrel", "glass"],
+    palette: { floor: "#1b2236", floorAlt: "#212940", deep: "#070a14", accent: "#38f3ff", glow: "#ff4fd8", tint: "rgba(56,243,255,0.05)" },
+    wind: 0, ambient: "#7ddcff", musicRoot: 110,
+  },
+  {
+    id: "cryo", name: "CRYO CITADEL", sub: "FROZEN PIXEL LAB",
+    bossName: "FROST CORE",
+    hazard: ["icepillar", "icicle", "toxic"],
+    palette: { floor: "#1a2c3a", floorAlt: "#223a4c", deep: "#060d14", accent: "#7fd8ff", glow: "#c6f4ff", tint: "rgba(140,220,255,0.07)" },
+    wind: 0, ambient: "#c6f4ff", musicRoot: 130.8,
+  },
+  {
+    id: "magma", name: "MAGMA SECTOR", sub: "VOLCANIC FORGE",
+    bossName: "CINDER COLOSSUS",
+    hazard: ["vent", "barrel"],
+    palette: { floor: "#2e1a16", floorAlt: "#3a211b", deep: "#0d0505", accent: "#ff7a2f", glow: "#ffd34d", tint: "rgba(255,110,47,0.06)" },
+    wind: 0, ambient: "#ffb03a", musicRoot: 98,
+  },
+  {
+    id: "biolab", name: "BIO-LAB RUIN", sub: "OVERGROWN FACILITY",
+    bossName: "HIVE MATRIARCH",
+    hazard: ["toxic", "icepillar"],
+    palette: { floor: "#1a2a20", floorAlt: "#213527", deep: "#060d09", accent: "#7dff5c", glow: "#a8ff3d", tint: "rgba(140,255,110,0.05)" },
+    wind: 0, ambient: "#b8ff9d", musicRoot: 123.5,
+  },
+  {
+    id: "spire", name: "SKYLINE SPIRE", sub: "NEON ROOFTOP STORM",
+    bossName: "STORM VALKYRIE",
+    hazard: ["glass", "gust"],
+    palette: { floor: "#1e2138", floorAlt: "#262a46", deep: "#05060f", accent: "#9d7dff", glow: "#4fe0ff", tint: "rgba(160,150,255,0.06)" },
+    wind: 0.55, ambient: "#cfd8ff", musicRoot: 146.8,
+  },
+  {
+    id: "voidrift", name: "VOID RIFT", sub: "SHIFTING GLITCH DIMENSION",
+    bossName: "X-Y SOVEREIGN",
+    hazard: ["well", "icepillar"],
+    palette: { floor: "#1c1430", floorAlt: "#251a3d", deep: "#07040f", accent: "#ff4fd8", glow: "#ffe14a", tint: "rgba(190,80,255,0.08)" },
+    wind: 0, ambient: "#e0b8ff", musicRoot: 87.3,
+  },
+];
+
+export const STAGE_BY_ID = Object.fromEntries(
+  STAGES.map((s) => [s.id, s]),
+) as Record<StageId, StageDef>;
 
 export const UPGRADES: UpgradeDef[] = [
   { id: "firerate", name: "RAPID TRIGGER", desc: "+20% fire rate", color: "#ffd34d", max: 5 },

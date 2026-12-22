@@ -11,6 +11,116 @@ const THROTTLE: Partial<Record<SfxName, number>> = {
   explosion: 0.05, enemyShot: 0.05, crit: 0.05, laser: 0.1,
 };
 
+/* Minor / dorian flavour per stage so each arena has its own mood. */
+const SCALES: Record<string, number[]> = {
+  foundry: [0, 3, 5, 7, 10],
+  cryo: [0, 2, 3, 7, 9],
+  magma: [0, 1, 5, 7, 8],
+  biolab: [0, 2, 3, 5, 7],
+  spire: [0, 4, 7, 11, 14],
+  voidrift: [0, 1, 6, 7, 10],
+};
+
+/**
+ * Procedural chiptune loop. Scheduling happens from the engine's frame loop
+ * (never setInterval), so there is no extra timer to clean up.
+ */
+export class Music {
+  on: boolean;
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private stage = "foundry";
+  private step = 0;
+  private nextAt = 0;
+  private bpm = 104;
+
+  constructor(on: boolean) {
+    this.on = on;
+  }
+
+  unlock() {
+    if (!this.on) return;
+    try {
+      if (!this.ctx) {
+        const Ctor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctor) return;
+        this.ctx = new Ctor();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.16;
+        this.master.connect(this.ctx.destination);
+        this.nextAt = this.ctx.currentTime + 0.05;
+      }
+      if (this.ctx.state === "suspended") void this.ctx.resume();
+    } catch {
+      this.ctx = null;
+    }
+  }
+
+  setStage(id: string) {
+    this.stage = id;
+  }
+
+  toggle() {
+    this.on = !this.on;
+    if (this.on) this.unlock();
+    else if (this.master && this.ctx) this.master.gain.value = 0;
+  }
+
+  close() {
+    if (this.ctx) void this.ctx.close().catch(() => undefined);
+    this.ctx = null;
+  }
+
+  /** Called every frame; schedules notes up to 120ms ahead of the clock. */
+  tick() {
+    if (!this.on) return;
+    this.unlock();
+    if (!this.ctx || !this.master) return;
+    const spb = 60 / this.bpm / 2; // 16th notes
+    const scale = SCALES[this.stage] ?? SCALES.foundry;
+    const root = this.stage === "magma" ? 87 : this.stage === "voidrift" ? 92 : 110;
+    let guard = 0;
+    while (this.nextAt < this.ctx.currentTime + 0.12 && guard++ < 16) {
+      const s = this.step;
+      const t = this.nextAt;
+      const beat = s % 8;
+      // Bass pulse every beat, arpeggio on the scale, hat on odd 16ths.
+      if (beat === 0 || beat === 4) {
+        this.note(root / 2, t, 0.16, "triangle", 0.5, scale[(s / 4 | 0) % scale.length]);
+      }
+      if (s % 2 === 0) {
+        const deg = scale[(s / 2 | 0) % scale.length];
+        this.note(root * 2, t, 0.09, "square", 0.22, deg);
+      }
+      if (s % 8 === 6) this.note(root * 3, t, 0.05, "square", 0.12, scale[2]);
+      this.step = (s + 1) % 64;
+      this.nextAt += spb;
+    }
+  }
+
+  private note(base: number, t: number, dur: number, type: OscillatorType, vol: number, semis: number) {
+    if (!this.ctx || !this.master) return;
+    try {
+      const f = base * Math.pow(2, semis / 12);
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g);
+      g.connect(this.master);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+    } catch {
+      /* music is cosmetic */
+    }
+  }
+}
+
 export class Sfx {
   enabled: boolean;
   private ctx: AudioContext | null = null;

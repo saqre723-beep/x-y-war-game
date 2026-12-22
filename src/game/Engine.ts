@@ -1,11 +1,13 @@
-import { Sfx, type SfxName } from "./audio";
-import { CHARACTERS, H, RARITY, UPGRADES, W, WEAPONS, WEAPON_BY_ID } from "./data";
+import { Music, Sfx, type SfxName } from "./audio";
+import { CHARACTERS, H, RARITY, STAGES, STAGE_BY_ID, UPGRADES, W, WAVES_PER_STAGE, WEAPONS, WEAPON_BY_ID } from "./data";
 import {
   characterSprite,
   crateSprite,
   enemySprite,
+  hazardSprite,
   iconSprite,
   pickupSprite,
+  turretSprite,
   weaponMeta,
   weaponSprite,
 } from "./sprites";
@@ -15,7 +17,12 @@ import type {
   EnemyKind,
   GameSnapshot,
   GameStatus,
+  Hazard,
+  HazardKind,
   Rarity,
+  StageDef,
+  StageId,
+  Turret,
   UpgradeChoice,
   UpgradeId,
   WeaponDef,
@@ -42,6 +49,29 @@ const TAU = Math.PI * 2;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const pick = <T,>(list: T[]) => list[Math.floor(Math.random() * list.length)];
+/** Converts "#rrggbb" to an rgba() string with the given alpha. */
+function hexAlpha(hex: string, alpha: number) {
+  const h = hex.replace("#", "");
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha))})`;
+}
+
+/** Per-archetype hazard tuning: size, toughness and lifetime. */
+const HAZARD_SPEC: Record<
+  HazardKind,
+  { r: number; hp: number; life: number; solid: boolean }
+> = {
+  barrel: { r: 6, hp: 2, life: 0, solid: false },
+  icepillar: { r: 7, hp: 5, life: 0, solid: true },
+  icicle: { r: 4, hp: 1, life: 0, solid: false },
+  vent: { r: 9, hp: 99, life: 0, solid: false },
+  toxic: { r: 13, hp: 99, life: 0, solid: false },
+  glass: { r: 7, hp: 3, life: 0, solid: true },
+  gust: { r: 1, hp: 0, life: 0, solid: false },
+  well: { r: 1, hp: 0, life: 0, solid: false },
+};
 function angDiff(a: number, b: number) {
   let d = a - b;
   while (d > Math.PI) d -= TAU;
@@ -99,13 +129,29 @@ interface Enemy {
   links: Enemy[]; dead: boolean;
 }
 
-type ShotKind = "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket" | "orb" | "reflect" | "drone";
+type ShotKind =
+  | "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket"
+  | "orb" | "reflect" | "drone"
+  | "disc"    // boomerang: flies out, then curves home
+  | "grenade" // cluster mortar shell
+  | "mini"    // cluster bomblet that bounces
+  | "mirror"  // ricocheting laser
+  | "blob"    // acid glob that leaves a puddle
+  | "arrow"   // singularity bow bolt
+  | "star"    // homing star-shard
+  | "hammer"; // gravity hammer shockwave wavefront
 
 interface Shot {
   kind: ShotKind; x: number; y: number; vx: number; vy: number; r: number;
   life: number; max: number; dmg: number; dk: DamageKind; pierce: number; bounces: number;
   hit: Map<number, number>; crit: boolean; critMul: number; knock: number; color: string;
   spin: number; dead: boolean;
+  /** Boomerang phase: 1 = outbound, -1 = returning to the player. */
+  phase?: number;
+  /** travelled distance, used by boomerang + homing shots. */
+  dist?: number;
+  /** charge time for bow-type shots. */
+  charge?: number;
 }
 
 interface EShot { x: number; y: number; vx: number; vy: number; r: number; life: number; dmg: number; color: string; dead: boolean }
@@ -157,6 +203,7 @@ export class Engine {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly cb: EngineCallbacks;
   private readonly sfx: Sfx;
+  private readonly music: Music;
 
   private status: GameStatus = "menu";
   private character: CharacterId;
@@ -206,6 +253,21 @@ export class Engine {
   private nextId = 1;
   private emitTimer = 0;
   private bossName = "OMEGA WARDEN";
+  private stage: StageId = "foundry";
+  private endless = false;
+  private hazards: Hazard[] = [];
+  private turrets: Turret[] = [];
+  private unlocked: StageId[] = ["foundry"];
+  private stageCleared = false;
+  /** Slow field from Nova's Time Field. */
+  private timeField = { x: 0, y: 0, r: 0, t: 0 };
+  /** Aegis Barrier Wall: vertical span that blocks enemy shots. */
+  private barrier = { x1: 0, x2: 0, y: 0, t: 0 };
+  private bioBurst = 0;
+  private orbital = { x: 0, y: 0, t: -1, phase: 0 };
+  private windPhase = 0;
+  private lightning = 0;
+  private floorSeed = 0;
 
   private keys = new Set<string>();
   private mouse = { x: W / 2, y: H / 2, down: false, active: false, moveAt: -99 };
@@ -223,11 +285,13 @@ export class Engine {
   private last = performance.now();
   private destroyed = false;
 
-  private deepLayer: HTMLCanvasElement;
-  private floorLayer: HTMLCanvasElement;
+  private deepLayer!: HTMLCanvasElement;
+  private floorLayer!: HTMLCanvasElement;
   private vignette: HTMLCanvasElement;
   private lamps: Lamp[] = [];
   private motes: Mote[] = [];
+  private parallax: HTMLCanvasElement[] = [];
+  private stageKey: StageId | null = null;
 
   constructor(canvas: HTMLCanvasElement, cb: EngineCallbacks) {
     const ctx = canvas.getContext("2d");
@@ -244,12 +308,16 @@ export class Engine {
     this.sfx = new Sfx(readStore("xywar-sound") !== "off");
     const savedChar = readStore("xywar-char") as CharacterId | null;
     this.character = savedChar && CHARACTERS[savedChar] ? savedChar : "vector";
+    const savedStage = readStore("xywar-stage") as StageId | null;
+    if (savedStage && STAGE_BY_ID[savedStage]) this.stage = savedStage;
+    const savedUnlocked = readStore("xywar-unlocked");
+    if (savedUnlocked === "all") this.unlocked = STAGES.map((s) => s.id);
     this.player = this.makePlayer();
     this.inv = this.makeInventory();
+    this.music = new Music(readStore("xywar-music") !== "off");
 
-    this.deepLayer = this.buildDeepLayer();
-    this.floorLayer = this.buildFloorLayer();
     this.vignette = this.buildVignette();
+    this.buildStageLayers();
 
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
@@ -289,13 +357,8 @@ export class Engine {
 
   /* ------------------------------ Public API ------------------------------ */
 
-  start = () => {
-    this.sfx.unlock();
-    this.stats = baseStats();
-    this.levels = baseLevels();
-    this.player = this.makePlayer();
-    this.inv = this.makeInventory();
-    this.current = "pistol";
+  /** Clears every battle system so restarts and stage swaps start from zero. */
+  private resetBattle() {
     this.enemies = [];
     this.queue = [];
     this.shots = [];
@@ -308,9 +371,17 @@ export class Engine {
     this.crates = [];
     this.holes = [];
     this.ghosts = [];
+    this.hazards = [];
+    this.turrets = [];
     this.drone = null;
     this.choices = [];
     this.banner = null;
+    this.timeField = { x: 0, y: 0, r: 0, t: 0 };
+    this.barrier = { x1: 0, x2: 0, y: 0, t: 0 };
+    this.orbital = { x: 0, y: 0, t: -1, phase: 0 };
+    this.bioBurst = 0;
+    this.lightning = 0;
+    this.windPhase = 0;
     this.score = 0;
     this.wave = 1;
     this.kills = 0;
@@ -318,17 +389,89 @@ export class Engine {
     this.comboTimer = 0;
     this.maxCombo = 0;
     this.newBest = false;
+    this.stageCleared = false;
     this.elapsed = 0;
     this.shake = 0;
     this.hitstop = 0;
     this.hurtFlash = 0;
     this.fireCd = 0;
     this.railCharge = -1;
+    this.stats = baseStats();
+    this.levels = baseLevels();
+    this.player = this.makePlayer();
+    this.inv = this.makeInventory();
+    this.current = "pistol";
     this.clearInputs();
+    this.buildStageLayers();
+    this.spawnStageHazards();
+  }
+
+  /** Campaign start: five waves then the stage boss. */
+  start = () => {
+    this.sfx.unlock();
+    this.endless = false;
+    this.resetBattle();
     this.setupWave();
     this.status = "playing";
     this.last = performance.now();
+    this.music.setStage(this.stage);
     this.sfx.play("upgrade");
+    this.emit();
+  };
+
+  /** Endless Mode: never-ending waves with a random boss every fifth. */
+  startEndless = () => {
+    this.sfx.unlock();
+    this.endless = true;
+    this.resetBattle();
+    this.setupWave();
+    this.status = "playing";
+    this.last = performance.now();
+    this.music.setStage(this.stage);
+    this.sfx.play("upgrade");
+    this.emit();
+  };
+
+  setStage = (id: StageId) => {
+    this.stage = id;
+    writeStore("xywar-stage", id);
+    // Layers rebuild whenever the menu is not mid-run.
+    if (this.status !== "playing" && this.status !== "upgrade") this.buildStageLayers();
+    this.sfx.play("select");
+    this.emit();
+  };
+
+  toggleEndless = () => {
+    this.endless = !this.endless;
+    this.sfx.play("select");
+    this.emit();
+  };
+
+  nextStage = () => {
+    if (this.endless) return;
+    const i = STAGES.findIndex((s) => s.id === this.stage);
+    const next = STAGES[(i + 1) % STAGES.length].id;
+    this.stage = next;
+    writeStore("xywar-stage", next);
+    this.resetBattle();
+    this.setupWave();
+    this.status = "playing";
+    this.last = performance.now();
+    this.music.setStage(next);
+    this.emit();
+  };
+
+  /** Dev/testing helper: expose every stage without playing through the campaign. */
+  unlockAllStages = (on: boolean) => {
+    this.unlocked = on ? STAGES.map((s) => s.id) : ["foundry"];
+    writeStore("xywar-unlocked", on ? "all" : "foundry");
+    this.sfx.play("select");
+    this.emit();
+  };
+
+  toggleMusic = () => {
+    this.music.toggle();
+    writeStore("xywar-music", this.music.on ? "on" : "off");
     this.emit();
   };
 
@@ -444,6 +587,7 @@ export class Engine {
     this.unlockOff?.();
     this.unlockOff = null;
     this.sfx.close();
+    this.music.close();
   };
 
   /* ------------------------------ Setup ------------------------------ */
@@ -473,7 +617,9 @@ export class Engine {
   }
 
   private setupWave() {
-    const boss = this.wave % 5 === 0;
+    const boss = !this.endless && this.wave === WAVES_PER_STAGE
+      ? true
+      : this.wave % WAVES_PER_STAGE === 0;
     this.toSpawn = boss ? 3 + Math.floor(this.wave / 2) : Math.round(7 + this.wave * 2.3);
     this.spawned = 0;
     this.spawnTimer = 1.3;
@@ -481,7 +627,9 @@ export class Engine {
     this.clearTimer = -1;
     this.eShots = [];
     if (boss) {
-      this.bossName = pick(["OMEGA WARDEN", "IRON HYDRA", "NULL TITAN", "CRIMSON ENGINE"]);
+      this.bossName = this.endless
+        ? pick(["OMEGA WARDEN", "IRON HYDRA", "NULL TITAN", "CRIMSON ENGINE", STAGE_BY_ID[this.stage].bossName])
+        : STAGE_BY_ID[this.stage].bossName;
       this.setBanner("BOSS INCOMING", `WAVE ${this.wave} // ${this.bossName}`, "#ff3355", 2.8);
       this.sfx.play("alarm");
     } else {
@@ -528,6 +676,7 @@ export class Engine {
     }
     this.sfx.unlock();
     if (code === "KeyM") this.toggleSound();
+    if (code === "KeyN") this.toggleMusic();
     if (code === "KeyF") this.cb.onFullscreen();
     if ((code === "KeyP" || code === "Escape") && (this.status === "playing" || this.status === "paused")) {
       e.preventDefault();
@@ -539,6 +688,11 @@ export class Engine {
       this.start();
       return;
     }
+    if (code === "Enter" && this.status === "stageclear") {
+      e.preventDefault();
+      this.nextStage();
+      return;
+    }
     if (this.status === "upgrade") {
       const n = ["Digit1", "Digit2", "Digit3"].indexOf(code);
       if (n >= 0) this.chooseUpgrade(n);
@@ -548,9 +702,13 @@ export class Engine {
     if (code === "Space" || code === "ShiftLeft" || code === "ShiftRight") this.useAbility();
     if (code === "KeyQ") this.cycle(-1);
     if (code === "KeyE") this.cycle(1);
-    const slotKeys = ["Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal"];
+    const slotKeys = [
+      "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
+      "Digit0", "Minus", "Equal", "Backquote", "BracketLeft", "BracketRight", "Semicolon",
+      "Quote", "Comma", "Period", "Slash",
+    ];
     const slot = slotKeys.indexOf(code);
-    if (slot >= 0) this.switchWeapon(WEAPONS[slot].id);
+    if (slot >= 0 && slot < WEAPONS.length) this.switchWeapon(WEAPONS[slot].id);
     this.keys.add(code);
   };
 
@@ -668,6 +826,7 @@ export class Engine {
     this.last = now;
     this.time += dt;
     if (this.status === "playing") this.update(dt);
+    this.music.tick();
     this.render();
     this.raf = requestAnimationFrame(this.loop);
   };
@@ -707,6 +866,10 @@ export class Engine {
     this.updateShots(dt);
     this.updateEShots(dt);
     this.updateHoles(dt);
+    this.updateHazards(dt);
+    this.updateTurrets(dt);
+    this.updateFields(dt);
+    this.updateOrbital(dt);
     this.updateDrone(dt);
     this.updatePickups(dt);
     this.updateFx(dt);
@@ -838,6 +1001,57 @@ export class Engine {
       this.burst(p.x, p.y - 8, "#7dfcff", 10, 40);
       this.addText("DRONE ONLINE", p.x, p.y - 14, "#7dfcff", 7);
       this.sfx.play("weapon");
+    } else if (this.character === "titan") {
+      // Ground Slam: leap forward then stun everything nearby.
+      const mv = this.getMovement();
+      const ang = Math.hypot(mv.x, mv.y) > 0.1 ? Math.atan2(mv.y, mv.x) : p.aim;
+      p.dashX = Math.cos(ang);
+      p.dashY = Math.sin(ang);
+      p.dashT = 0.12;
+      p.invuln = Math.max(p.invuln, 0.3);
+      const sx = p.x + p.dashX * 22;
+      const sy = p.y + p.dashY * 22;
+      this.effects.push({ t: "ring", x: sx, y: sy, r: 4, max: 46, life: 0.3, dur: 0.3, color: "#ff9a4d" });
+      for (let i = 0; i < 20; i++) {
+        const a2 = (i / 20) * TAU;
+        this.addP(sx, sy, Math.cos(a2) * 150, Math.sin(a2) * 150, 0.3, "#ffe6c4", 2, 3);
+      }
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        const d = Math.hypot(e.x - sx, e.y - sy);
+        if (d > 46 + e.r) continue;
+        const nd = d || 1;
+        this.damageEnemy(e, 6 * this.stats.dmg, { dk: "shock", knock: 220, dirX: (e.x - sx) / nd, dirY: (e.y - sy) / nd });
+        e.freeze = Math.max(e.freeze, 1.1);
+        this.addText("STUN", e.x, e.y - e.r - 8, "#ffe14a", 6);
+      }
+      for (const b of this.eShots) if (Math.hypot(b.x - sx, b.y - sy) < 46) b.dead = true;
+      this.shake = Math.max(this.shake, 4);
+      this.sfx.play("explosion");
+    } else if (this.character === "nova") {
+      // Time Field: dome that slows enemies and their projectiles.
+      this.timeField = { x: p.x, y: p.y, r: 62, t: 3.5 };
+      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: 62, life: 0.4, dur: 0.4, color: "#4fd8ff" });
+      this.addText("TIME FIELD", p.x, p.y - 14, "#4fd8ff", 7);
+      this.sfx.play("phase");
+    } else if (this.character === "viper") {
+      // Bio-Burst: toxic nova that poisons and weakens.
+      this.bioBurst = 0.5;
+      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: 58, life: 0.45, dur: 0.45, color: "#7dff5c" });
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        const d = Math.hypot(e.x - p.x, e.y - p.y);
+        if (d > 58 + e.r) continue;
+        e.burn = 3;
+        e.burnDps = 3.2;
+        e.slow = 1.5;
+        this.damageEnemy(e, 4 * this.stats.dmg, { dk: "acid", knock: 60, dirX: (e.x - p.x) / (d || 1), dirY: (e.y - p.y) / (d || 1) });
+      }
+      for (let i = 0; i < 22; i++) {
+        const a2 = (i / 22) * TAU;
+        this.addP(p.x, p.y, Math.cos(a2) * 120, Math.sin(a2) * 120, 0.5, "#a8ff3d", 2, 3);
+      }
+      this.sfx.play("freeze");
     } else {
       p.phase = 2;
       p.nextCrit = true;
@@ -845,24 +1059,112 @@ export class Engine {
       this.addText("PHASE", p.x, p.y - 14, "#d2b8ff", 7);
       this.sfx.play("phase");
     }
+    if (this.character === "aegis") {
+      // Barrier Wall: horizontal energy wall in front of the player.
+      const y = clamp(p.y, A.y + 20, AB - 20);
+      this.barrier = { x1: A.x, x2: AR, y, t: 4 };
+      this.addText("BARRIER UP", p.x, p.y - 14, "#ffd34d", 7);
+      this.sfx.play("weapon");
+    }
     p.abilityCd = cd;
     p.abilityMax = cd;
   }
 
-  private hurtPlayer(amount: number) {
+  private updateFields(dt: number) {
+    if (this.timeField.t > 0) {
+      this.timeField.t -= dt;
+      const f = this.timeField;
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        if (Math.hypot(e.x - f.x, e.y - f.y) < f.r) e.slow = Math.max(e.slow, 0.2);
+      }
+      for (const b of this.eShots) {
+        if (Math.hypot(b.x - f.x, b.y - f.y) < f.r) {
+          b.x -= b.vx * dt * 0.45;
+          b.y -= b.vy * dt * 0.45;
+        }
+      }
+      if (Math.random() < 0.3) {
+        const a = rand(0, TAU);
+        this.addP(f.x + Math.cos(a) * f.r, f.y + Math.sin(a) * f.r, 0, -14, 0.5, "#4fd8ff", 1, 0);
+      }
+    }
+    if (this.barrier.t > 0) {
+      this.barrier.t -= dt;
+      if (Math.random() < 0.4) {
+        this.addP(rand(A.x + 8, AR - 8), this.barrier.y, 0, rand(-6, 6), 0.4, "#ffd34d", 1, 0);
+      }
+    }
+    if (this.bioBurst > 0) this.bioBurst -= dt;
+  }
+
+  /** Blocks enemy fire at the Barrier Wall while the player's shots pass. */
+  private updateOrbital(dt: number) {
+    const o = this.orbital;
+    if (o.t < 0) return;
+    o.t -= dt;
+    if (o.phase === 0) {
+      if (o.t <= 0) {
+        o.phase = 1;
+        o.t = 1.1;
+        this.shake = Math.max(this.shake, 6);
+        this.hitstop = Math.max(this.hitstop, 0.03);
+        this.sfx.play("rail");
+      }
+      return;
+    }
+    // X and Y beams: diagonal cross through the marked point.
+    const dmg = WEAPON_BY_ID.orbital.damage * this.stats.dmg * (1 + 0.25 * (this.inv.orbital.tier - 1));
+    const { crit, mul } = this.rollCrit();
+    for (const sign of [1, -1]) {
+      const dx = sign * 0.6;
+      const dy = sign * 0.8;
+      const t = (o.x - dx * 400 - o.x) * 0;
+      void t;
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        const px = e.x - o.x;
+        const py = e.y - o.y;
+        const along = px * dx + py * dy;
+        const perp = Math.abs(px * dy - py * dx);
+        if (perp < e.r + 7 && along > -400 && along < 400) {
+          this.damageEnemy(e, dmg, { dk: "beam", crit, critMul: mul, knock: 140, dirX: dy, dirY: dx });
+        }
+      }
+    }
+    for (const c of this.crates) {
+      if (Math.hypot(c.x - o.x, c.y - o.y) < 40) this.damageCrate(c, dmg);
+    }
+    for (let i = 0; i < 4; i++) {
+      const sign = Math.random() < 0.5 ? 1 : -1;
+      const d = rand(0, 300);
+      this.addP(o.x + sign * 0.6 * d, o.y + sign * 0.8 * d, rand(-30, 30), rand(-30, 30), 0.3, pick(["#ff4fd8", "#ffffff", "#ffe14a"]), 2, 3);
+    }
+    this.shake = Math.max(this.shake, 3);
+    if (o.t <= 0) {
+      this.effects.push({ t: "ring", x: o.x, y: o.y, r: 5, max: 70, life: 0.4, dur: 0.4, color: "#ff4fd8" });
+      this.orbital = { x: 0, y: 0, t: -1, phase: 0 };
+    }
+  }
+
+  private hurtPlayer(amount: number, raw = false) {
     const p = this.player;
     if (p.invuln > 0 || p.dashT > 0 || p.phase > 0 || this.status !== "playing") return;
-    let rem = Math.round(amount);
+    // Titan's armor soak and Viper's hazard immunity.
+    let dmg = raw ? amount : Math.max(1, Math.round(amount));
+    if (raw && this.character === "viper") dmg *= 0.5;
+    if (this.character === "titan") dmg *= 0.75;
     if (p.shield > 0) {
-      const absorb = Math.min(p.shield, rem);
+      const absorb = Math.min(p.shield, dmg);
       p.shield -= absorb;
-      rem -= absorb;
+      dmg -= absorb;
       this.burst(p.x, p.y, "#4fc3ff", 6, 40);
       if (p.shield <= 0) this.sfx.play("shieldBreak");
     }
-    p.hp = Math.max(0, p.hp - rem);
+    p.hp = Math.max(0, p.hp - dmg);
     p.shieldDelay = 3;
-    p.invuln = 0.55;
+    if (raw) p.invuln = Math.max(p.invuln, 0.1);
+    else p.invuln = 0.55;
     this.shake = Math.max(this.shake, 4);
     this.hurtFlash = 0.28;
     this.addText(`-${Math.round(amount)}`, p.x, p.y - 12, "#ff4a5a", 7);
@@ -982,7 +1284,7 @@ export class Engine {
   private spawnShot(o: {
     kind: ShotKind; angle: number; speed: number; dmg: number; dk: DamageKind;
     r?: number; life?: number; pierce?: number; bounces?: number; crit?: boolean; critMul?: number;
-    knock?: number; color: string; x?: number; y?: number;
+    knock?: number; color: string; x?: number; y?: number; phase?: number; charge?: number; dist?: number;
   }, twinOk = true) {
     const mz = o.x !== undefined && o.y !== undefined ? { x: o.x, y: o.y } : this.muzzle();
     const offs = twinOk && this.stats.twin > 0 ? (this.stats.twin === 1 ? [-2.5, 2.5] : [-4, 0, 4]) : [0];
@@ -997,7 +1299,7 @@ export class Engine {
         r: o.r ?? 1.5, life, max: life, dmg: o.dmg * (offs.length > 1 ? 0.8 : 1), dk: o.dk,
         pierce: (o.pierce ?? 0) + pierceBonus, bounces: o.bounces ?? 0, hit: new Map(),
         crit: o.crit ?? false, critMul: o.critMul ?? 1, knock: o.knock ?? 40, color: o.color,
-        spin: 0, dead: false,
+        spin: 0, dead: false, phase: o.phase, dist: o.dist ?? 0, charge: o.charge,
       });
     }
   }
@@ -1070,9 +1372,141 @@ export class Engine {
       case "blackhole":
         this.spawnShot({ ...base, kind: "orb", angle: a, speed: w.speed, r: 4, life: 0.85, color: "#a35cff" }, false);
         break;
+      case "hammer":
+        this.hammerSlam(dmg, crit, mul, tier);
+        break;
+      case "disc":
+        this.spawnShot({ ...base, kind: "disc", angle: a, speed: w.speed, r: 5, life: 3, pierce: 99, knock: 70, color: "#4fe0ff", phase: 1, dist: 0 }, false);
+        break;
+      case "mortar":
+        this.spawnShot({ ...base, kind: "grenade", angle: a, speed: w.speed, r: 3, life: 1.5, color: "#d9ff5c" }, false);
+        break;
+      case "mirror":
+        this.spawnShot({ ...base, kind: "mirror", angle: a, speed: w.speed, r: 2.5, life: 2.2, pierce: 2, bounces: 3 + tier, color: "#7dfcff" }, false);
+        break;
+      case "acid":
+        this.spawnShot({ ...base, kind: "blob", angle: a + rand(-0.14, 0.14), speed: w.speed * rand(0.85, 1.1), r: 2.5, life: 0.55, pierce: 99, knock: 4, color: "#a8ff3d" }, false);
+        break;
+      case "tesla":
+        this.deployTurret(tier);
+        break;
+      case "bow":
+        this.spawnShot({ ...base, kind: "arrow", angle: a, speed: w.speed, r: 3, life: 1.6, pierce: 1, knock: 40, color: "#ffd166", charge: 0.18 }, false);
+        break;
+      case "orbital":
+        this.orbital = { x: mz.x + Math.cos(a) * 90, y: mz.y + Math.sin(a) * 90, t: 1.05, phase: 0 };
+        void w;
+        this.effects.push({ t: "ring", x: this.orbital.x, y: this.orbital.y, r: 3, max: 22, life: 0.5, dur: 0.5, color: "#ff4fd8" });
+        break;
       default:
         break;
     }
+  }
+
+  /** Gravity Hammer: radial shockwave that also shatters front shields. */
+  private hammerSlam(dmg: number, crit: boolean, mul: number, tier: number) {
+    const p = this.player;
+    const radius = 40 + tier * 6;
+    this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: radius, life: 0.3, dur: 0.3, color: "#ff8c3d" });
+    for (let i = 0; i < 18; i++) {
+      const a = (i / 18) * TAU;
+      this.addP(p.x + Math.cos(a) * 8, p.y + Math.sin(a) * 8, Math.cos(a) * 130, Math.sin(a) * 130, 0.3, "#ffd9a8", 2, 3);
+    }
+    for (const e of this.enemies) {
+      if (e.dead || e.spawnT > 0) continue;
+      const d = Math.hypot(e.x - p.x, e.y - p.y);
+      if (d > radius + e.r) continue;
+      const nd = d || 1;
+      const res = this.damageEnemy(e, dmg * (1 - 0.45 * Math.min(1, d / radius)), {
+        dk: "shock", crit, critMul: mul, knock: 260, dirX: (e.x - p.x) / nd, dirY: (e.y - p.y) / nd,
+      });
+      // The slam crushes shield brutes regardless of facing.
+      if (res === "blocked" && e.kind === "brute") {
+        e.shieldHp = 0;
+        this.damageEnemy(e, dmg, { dk: "melee", crit, critMul: mul, knock: 180, dirX: (e.x - p.x) / nd, dirY: (e.y - p.y) / nd });
+        this.addText("SHATTER", e.x, e.y - e.r - 8, "#ff8c3d", 7);
+      }
+    }
+    for (const c of this.crates) if (Math.hypot(c.x - p.x, c.y - p.y) < radius) this.damageCrate(c, dmg);
+    for (const h of this.hazards) if (h.kind === "barrel" && Math.hypot(h.x - p.x, h.y - p.y) < radius) this.hurtHazard(h, dmg);
+    // clears close enemy fire
+    for (const b of this.eShots) if (Math.hypot(b.x - p.x, b.y - p.y) < radius) { b.dead = true; this.burst(b.x, b.y, "#ffd9a8", 3, 30); }
+    this.shake = Math.max(this.shake, 3.5);
+    this.sfx.play("explosion");
+  }
+
+  /** Tesla Coil Turret: deploys an auto-zapping coil, capped at two. */
+  private deployTurret(tier: number) {
+    if (this.turrets.length >= 2) {
+      const oldest = this.turrets[0];
+      this.burst(oldest.x, oldest.y, "#9d7dff", 10, 40);
+      this.turrets.shift();
+    }
+    const p = this.player;
+    const a = rand(0, TAU);
+    const x = clamp(p.x + Math.cos(a) * 22, A.x + 10, AR - 10);
+    const y = clamp(p.y + Math.sin(a) * 22, A.y + 10, AB - 10);
+    this.turrets.push({ x, y, life: 12 + tier * 4, cd: 0.4, ang: 0, hp: 20, zap: 0, dead: false });
+    this.burst(x, y, "#9d7dff", 14, 55);
+    this.effects.push({ t: "ring", x, y, r: 3, max: 26, life: 0.35, dur: 0.35, color: "#9d7dff" });
+    this.addText("TURRET ONLINE", x, y - 14, "#9d7dff", 7);
+    this.sfx.play("weapon");
+  }
+
+  private updateTurrets(dt: number) {
+    const bonus = this.character === "aegis" ? 1.2 : 1;
+    for (const t of this.turrets) {
+      t.life -= dt;
+      t.zap = Math.max(0, t.zap - dt);
+      if (t.life <= 0) {
+        t.dead = true;
+        this.burst(t.x, t.y, "#9d7dff", 12, 45);
+        continue;
+      }
+      t.cd -= dt;
+      if (t.cd > 0) continue;
+      const target = this.nearestEnemy(t.x, t.y, 130);
+      if (!target) {
+        t.cd = 0.2;
+        continue;
+      }
+      t.ang = Math.atan2(target.y - t.y, target.x - t.x);
+      t.cd = 0.42;
+      t.zap = 0.14;
+      const dmg = 4.5 * this.stats.dmg * bonus * (1 + 0.3 * (this.inv.tesla.tier - 1));
+      const { crit, mul } = this.rollCrit();
+      this.chainFrom(t.x, t.y, dmg, crit, mul, 2 + this.inv.tesla.tier, target);
+    }
+    this.turrets = this.turrets.filter((t) => !t.dead);
+  }
+
+  /** Chain lightning starting from an arbitrary point (shared by gun + turret). */
+  private chainFrom(
+    x: number, y: number, dmg: number, crit: boolean, mul: number, jumps: number, first: Enemy,
+  ) {
+    const pts: [number, number][] = [[x, y]];
+    const hit = new Set<number>();
+    let cur: Enemy | null = first;
+    for (let i = 0; i < jumps && cur; i++) {
+      const target: Enemy = cur;
+      pts.push([target.x, target.y]);
+      hit.add(target.id);
+      const prev = pts[pts.length - 2];
+      const d = Math.hypot(target.x - prev[0], target.y - prev[1]) || 1;
+      this.damageEnemy(target, dmg * (1 - i * 0.12), {
+        dk: "lightning", crit, critMul: mul, knock: 26, dirX: (target.x - prev[0]) / d, dirY: (target.y - prev[1]) / d,
+      });
+      this.burst(target.x, target.y, "#8af7ff", 4, 40);
+      let next: Enemy | null = null;
+      let nd = 70;
+      for (const e of this.enemies) {
+        if (e.dead || hit.has(e.id) || e.spawnT > 0) continue;
+        const dd = Math.hypot(e.x - target.x, e.y - target.y);
+        if (dd < nd) { nd = dd; next = e; }
+      }
+      cur = next;
+    }
+    this.effects.push({ t: "arc", pts, life: 0.15, dur: 0.15, color: "#8af7ff" });
   }
 
   private updateRail(dt: number) {
@@ -1239,19 +1673,77 @@ export class Engine {
         this.addP(s.x, s.y, rand(-6, 6), rand(-6, 6), 0.25, "#7dff6b", 1, 2);
       } else if (s.kind === "shard" && Math.random() < 0.4) {
         this.addP(s.x, s.y, 0, 0, 0.2, "#e3f8ff", 1, 0);
+      } else if (s.kind === "disc") {
+        // Boomerang: outbound until out of steam, then curves back home.
+        s.dist = (s.dist ?? 0) + Math.hypot(s.vx, s.vy) * dt;
+        if (s.phase === 1 && s.dist > 150) s.phase = -1;
+        if (s.phase === -1) {
+          const dx = this.player.x - s.x;
+          const dy = this.player.y - s.y;
+          const d = Math.hypot(dx, dy) || 1;
+          const steer = Math.min(1, dt * 7);
+          s.vx += (dx / d) * 900 * steer;
+          s.vy += (dy / d) * 900 * steer;
+          const sp = Math.hypot(s.vx, s.vy) || 1;
+          s.vx = (s.vx / sp) * 205;
+          s.vy = (s.vy / sp) * 205;
+          if (d < 10) {
+            s.dead = true;
+            break;
+          }
+        }
+        s.hit.clear();
+        if (Math.random() < 0.5) this.addP(s.x, s.y, rand(-8, 8), rand(-8, 8), 0.2, "#4fe0ff", 1, 2);
+      } else if (s.kind === "grenade") {
+        s.vx *= 1 - Math.min(1, dt * 1.3);
+        s.vy *= 1 - Math.min(1, dt * 1.3);
+        if (Math.random() < 0.6) this.addP(s.x, s.y, rand(-10, 10), rand(-10, 4), 0.3, "#9aa4b8", 2, 2);
+      } else if (s.kind === "mini") {
+        s.vx *= 1 - Math.min(1, dt * 2.4);
+        s.vy *= 1 - Math.min(1, dt * 2.4);
+        s.spin += dt * 12;
+      } else if (s.kind === "blob") {
+        if (Math.random() < 0.45) this.addP(s.x, s.y, rand(-14, 14), rand(-14, 14), 0.3, "#a8ff3d", 1, 3);
+      } else if (s.kind === "mirror") {
+        if (Math.random() < 0.7) this.addP(s.x, s.y, 0, 0, 0.18, "#7dfcff", 2, 0);
+      } else if (s.kind === "arrow") {
+        if (Math.random() < 0.6) this.addP(s.x, s.y, -s.vx * 0.08, -s.vy * 0.08, 0.22, "#ffd166", 1, 2);
+      } else if (s.kind === "star") {
+        // Homing star-shard: bends toward the nearest living enemy.
+        s.dist = (s.dist ?? 0) + 1;
+        const t = this.nearestEnemy(s.x, s.y, 150);
+        if (t) {
+          const dx = t.x - s.x;
+          const dy = t.y - s.y;
+          const d = Math.hypot(dx, dy) || 1;
+          s.vx += (dx / d) * 480 * dt;
+          s.vy += (dy / d) * 480 * dt;
+          const sp = Math.hypot(s.vx, s.vy) || 1;
+          const cap = 190;
+          if (sp > cap) {
+            s.vx = (s.vx / sp) * cap;
+            s.vy = (s.vy / sp) * cap;
+          }
+        }
+        if (Math.random() < 0.7) this.addP(s.x, s.y, rand(-10, 10), rand(-10, 10), 0.2, "#fff4cf", 1, 2);
+      } else if (s.kind === "hammer") {
+        s.r += dt * 130;
+        s.hit.clear();
       }
       s.x += s.vx * dt;
       s.y += s.vy * dt;
 
       const out = s.x < A.x || s.x > AR || s.y < A.y || s.y > AB;
+      const canBounce = (s.kind === "saw" || s.kind === "mirror" || s.kind === "mini" || s.kind === "disc") && s.bounces > 0;
       if (out) {
-        if (s.kind === "saw" && s.bounces > 0) {
+        if (canBounce) {
           if (s.x < A.x || s.x > AR) s.vx = -s.vx;
           if (s.y < A.y || s.y > AB) s.vy = -s.vy;
           s.x = clamp(s.x, A.x, AR);
           s.y = clamp(s.y, A.y, AB);
           s.bounces--;
-          this.burst(s.x, s.y, "#ffffff", 5, 50);
+          s.hit.clear();
+          this.burst(s.x, s.y, s.kind === "mirror" ? "#7dfcff" : "#ffffff", 5, 50);
           this.sfx.play("block");
         } else {
           s.x = clamp(s.x, A.x, AR);
@@ -1268,11 +1760,11 @@ export class Engine {
       for (const c of this.crates) {
         if (c.dead) continue;
         if (Math.hypot(c.x - s.x, c.y - s.y) < c.r + s.r) {
-          if (s.kind === "rocket" || s.kind === "orb") {
-            this.endShot(s);
-            break;
-          }
-          if (s.hit.has(-c.id)) continue;
+        if (s.kind === "rocket" || s.kind === "orb" || s.kind === "grenade" || s.kind === "mini") {
+          this.endShot(s);
+          break;
+        }
+        if (s.hit.has(-c.id)) continue;
           s.hit.set(-c.id, this.elapsed);
           this.damageCrate(c, s.dmg);
           if (s.kind !== "saw" && s.kind !== "flame") {
@@ -1291,7 +1783,7 @@ export class Engine {
         if (dx * dx + dy * dy > rr * rr) continue;
         const prev = s.hit.get(e.id);
         if (prev !== undefined && !(s.kind === "saw" && this.elapsed - prev > 0.35)) continue;
-        if (s.kind === "rocket" || s.kind === "orb") {
+        if (s.kind === "rocket" || s.kind === "orb" || s.kind === "grenade" || s.kind === "mini") {
           this.endShot(s);
           break;
         }
@@ -1336,6 +1828,45 @@ export class Engine {
     } else if (s.kind === "orb") {
       this.holes.push({ x: s.x, y: s.y, life: 1.4, max: 1.4, dmg: s.dmg, tick: 0, crit: s.crit, critMul: s.critMul });
       this.sfx.play("blackhole");
+    } else if (s.kind === "grenade") {
+      // Cluster Mortar: shell splits into five bouncing bomblets.
+      const tier = this.inv.mortar.tier;
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * TAU + rand(-0.2, 0.2);
+        const sp = rand(70, 120);
+        this.shots.push({
+          kind: "mini", x: s.x, y: s.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, r: 2.5,
+          life: 1.5, max: 1.5, dmg: s.dmg * 0.62 * (1 + 0.18 * (tier - 1)), dk: "explosive",
+          pierce: 0, bounces: 1, hit: new Map(), crit: s.crit, critMul: s.critMul,
+          knock: 90, color: "#d9ff5c", spin: rand(0, TAU), dead: false, dist: 0,
+        });
+      }
+      this.effects.push({ t: "flash", x: s.x, y: s.y, life: 0.07, dur: 0.07, size: 7, color: "#d9ff5c" });
+      this.sfx.play("explosion");
+      this.shake = Math.max(this.shake, 2);
+    } else if (s.kind === "blob") {
+      // Acid Sprayer: leave a sizzling puddle that shreds armored foes.
+      this.hazards.push({
+        kind: "toxic", id: this.nextId++, x: s.x, y: s.y, r: 10, hp: 99, maxHp: 99,
+        life: 4.5, max: 4.5, fuse: 0, armed: true, dead: false, flash: 0, seed: rand(0, TAU),
+      });
+      this.burst(s.x, s.y, "#a8ff3d", 4, 25);
+    } else if (s.kind === "arrow") {
+      // Singularity Bow: burst into homing star-shards.
+      const tier = this.inv.bow.tier;
+      const n = 6 + tier * 2;
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * TAU + rand(-0.25, 0.25);
+        this.shots.push({
+          kind: "star", x: s.x, y: s.y, vx: Math.cos(a) * 120, vy: Math.sin(a) * 120, r: 2,
+          life: 1.8, max: 1.8, dmg: s.dmg * 0.45 * (1 + 0.2 * (tier - 1)), dk: "plasma",
+          pierce: 0, bounces: 0, hit: new Map(), crit: s.crit, critMul: s.critMul,
+          knock: 30, color: "#ffd166", spin: rand(0, TAU), dead: false, dist: 0,
+        });
+      }
+      this.effects.push({ t: "ring", x: s.x, y: s.y, r: 4, max: 30, life: 0.3, dur: 0.3, color: "#ffd166" });
+      this.sfx.play("plasma");
     } else if (s.kind !== "flame") {
       this.burst(s.x, s.y, s.color, 3, 30);
     }
@@ -1348,6 +1879,13 @@ export class Engine {
       b.life -= dt;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
+      // Aegis Barrier Wall stops enemy fire (but not the player's own shots).
+      if (this.barrier.t > 0 && Math.abs(b.y - this.barrier.y) < 5) {
+        b.dead = true;
+        this.burst(b.x, b.y, "#ffd34d", 5, 40);
+        this.sfx.play("block");
+        continue;
+      }
       if (b.life <= 0 || b.x < A.x - 4 || b.x > AR + 4 || b.y < A.y - 4 || b.y > AB + 4) {
         b.dead = true;
         continue;
@@ -1360,6 +1898,165 @@ export class Engine {
       }
     }
     this.eShots = this.eShots.filter((b) => !b.dead);
+  }
+
+  /** Damages a destructible hazard; barrels chain-detonate. */
+  private hurtHazard(h: Hazard, dmg: number) {
+    if (h.dead || h.maxHp <= 1) return;
+    h.hp -= dmg;
+    h.flash = 0.08;
+    if (h.hp > 0) return;
+    h.dead = true;
+    if (h.kind === "barrel") {
+      this.explosion(h.x, h.y, 40, 11, { playerDmg: 12, enemyDmg: 11 });
+      // Chain reaction into neighbouring barrels.
+      for (const o of this.hazards) {
+        if (o !== h && !o.dead && o.kind === "barrel" && Math.hypot(o.x - h.x, o.y - h.y) < 60) {
+          o.hp = 0;
+          o.dead = true;
+        }
+      }
+    } else if (h.kind === "icepillar") {
+      for (let i = 0; i < 14; i++) {
+        const a = rand(0, TAU);
+        this.addP(h.x, h.y, Math.cos(a) * rand(20, 70), Math.sin(a) * rand(20, 70), rand(0.3, 0.7), "#bfefff", 2, 3);
+      }
+      this.sfx.play("freeze");
+    } else if (h.kind === "glass") {
+      for (let i = 0; i < 14; i++) {
+        const a = rand(0, TAU);
+        this.addP(h.x, h.y, Math.cos(a) * rand(20, 70), Math.sin(a) * rand(20, 70), rand(0.25, 0.55), "#cfd8ff", 2, 3);
+      }
+      this.sfx.play("block");
+    }
+    this.addScore(20);
+  }
+
+  /** Advances stage hazards and applies their gameplay effects. */
+  private updateHazards(dt: number) {
+    const p = this.player;
+    const immune = this.character === "viper";
+    for (const h of this.hazards) {
+      h.flash = Math.max(0, h.flash - dt);
+      if (h.max > 0) {
+        h.life -= dt;
+        if (h.life <= 0) h.dead = true;
+      }
+      if (h.kind === "icicle" && !h.dead) {
+        h.fuse -= dt;
+        if (h.fuse <= 0.8 && !h.armed) h.armed = true;
+        if (h.fuse <= 0) {
+          h.dead = true;
+          // Icicle lands: damages anything standing beneath it.
+          for (const e of this.enemies) {
+            if (e.dead || e.spawnT > 0) continue;
+            if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + 12) {
+              this.damageEnemy(e, 6, { dk: "cryo", knock: 60, dirX: 0, dirY: 1 });
+              e.freeze = Math.max(e.freeze, 0.6);
+            }
+          }
+          if (Math.hypot(p.x - h.x, p.y - h.y) < p.r + 12) this.hurtPlayer(10);
+          for (let i = 0; i < 12; i++) {
+            this.addP(h.x + rand(-6, 6), h.y, rand(-25, 25), rand(10, 60), 0.4, "#bfefff", 2, 3);
+          }
+          this.effects.push({ t: "flash", x: h.x, y: h.y, life: 0.07, dur: 0.07, size: 6, color: "#c6f4ff" });
+          this.sfx.play("freeze");
+          continue;
+        }
+      }
+      if (h.kind === "vent" && !h.dead) {
+        h.fuse -= dt;
+        if (h.fuse <= 0.7 && !h.armed) {
+          h.armed = true;
+          this.sfx.play("fuse");
+        }
+        if (h.fuse <= 0) {
+          h.armed = false;
+          h.fuse = rand(3.5, 7);
+          // Eruption: lava column burns everything on the vent.
+          for (const e of this.enemies) {
+            if (e.dead || e.spawnT > 0) continue;
+            if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + h.r) this.damageEnemy(e, 9, { dk: "fire", knock: 50, dirX: 0, dirY: -1 });
+          }
+          if (Math.hypot(p.x - h.x, p.y - h.y) < p.r + h.r && !immune) this.hurtPlayer(14);
+          for (let i = 0; i < 26; i++) {
+            this.addP(h.x + rand(-6, 6), h.y + rand(-4, 4), rand(-40, 40), rand(-160, -70), rand(0.4, 0.9), pick(["#ff7a2f", "#ffd34d", "#ff3b2f"]), pick([1, 2, 3]), 2);
+          }
+          this.effects.push({ t: "ring", x: h.x, y: h.y, r: 4, max: h.r + 8, life: 0.35, dur: 0.35, color: "#ff7a2f" });
+          this.shake = Math.max(this.shake, 3);
+          this.sfx.play("explosion");
+        }
+        continue;
+      }
+      if (h.kind === "toxic" && !h.dead) {
+        const inPuddle = Math.hypot(p.x - h.x, p.y - h.y) < h.r;
+        if (inPuddle && !immune) {
+          p.speed = p.baseSpeed * this.stats.speed * 0.55;
+          this.hurtPlayer(1.2 * dt * 10, true);
+          if (Math.random() < 0.14) this.addP(p.x, p.y - 6, 0, -20, 0.4, "#a8ff3d", 1, 2);
+        } else if (inPuddle) {
+          p.speed = p.baseSpeed * this.stats.speed * 0.85;
+        }
+        for (const e of this.enemies) {
+          if (e.dead || e.spawnT > 0) continue;
+          if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + h.r * 0.8) {
+            e.slow = Math.max(e.slow, 0.35);
+            if (e.kind !== "boss") {
+              this.damageEnemy(e, 1.6 * dt, { dk: "acid", silent: true });
+              e.burn = Math.max(e.burn, 0.2);
+              e.burnDps = Math.max(e.burnDps, 1.4);
+            }
+          }
+        }
+        continue;
+      }
+    }
+    this.hazards = this.hazards.filter((h) => !h.dead);
+    // Wind gusts push projectiles on Skyline Spire.
+    const def = STAGE_BY_ID[this.stage];
+    if (def.wind > 0) {
+      this.windPhase += dt;
+      const gust = Math.sin(this.windPhase * 0.7) * def.wind;
+      for (const s of this.shots) {
+        if (s.kind === "hammer" || s.kind === "orb") continue;
+        s.vx += gust * 26 * dt;
+        s.vy += gust * 9 * dt;
+      }
+      for (const b of this.eShots) {
+        b.vx += gust * 22 * dt;
+        b.vy += gust * 8 * dt;
+      }
+    }
+    if (this.stage === "voidrift" && Math.random() < dt * 0.6) {
+      this.hazards.push({
+        kind: "well", id: this.nextId++, x: rand(A.x + 40, AR - 40), y: rand(A.y + 40, AB - 40),
+        r: 34, hp: 0, maxHp: 0, life: rand(4, 7), max: 6, fuse: 0, armed: true, dead: false, flash: 0, seed: rand(0, TAU),
+      });
+    }
+    for (const h of this.hazards) {
+      if (h.kind !== "well") continue;
+      const pull = Math.min(1, h.life / h.max);
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        const dx = h.x - e.x;
+        const dy = h.y - e.y;
+        const d = Math.hypot(dx, dy);
+        if (d < h.r * 2.2 && d > 2) {
+          const f = (1 - d / (h.r * 2.2)) * 120 * pull;
+          e.x += (dx / d) * f * dt;
+          e.y += (dy / d) * f * dt;
+        }
+      }
+      for (const b of this.eShots) {
+        const dx = h.x - b.x;
+        const dy = h.y - b.y;
+        const d = Math.hypot(dx, dy);
+        if (d < h.r * 2 && d > 2) {
+          b.vx += (dx / d) * 140 * pull * dt;
+          b.vy += (dy / d) * 140 * pull * dt;
+        }
+      }
+    }
   }
 
   private updateHoles(dt: number) {
@@ -2172,6 +2869,24 @@ export class Engine {
       const bonus = this.wave * 300;
       this.addScore(bonus);
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 10);
+      // Campaign: beating the boss wave clears the whole stage.
+      const wasBoss = this.wave % WAVES_PER_STAGE === 0;
+      if (!this.endless && wasBoss) {
+        this.stageCleared = true;
+        const idx = STAGES.findIndex((s) => s.id === this.stage);
+        const next = STAGES[idx + 1];
+        if (next && !this.unlocked.includes(next.id)) {
+          this.unlocked.push(next.id);
+          writeStore("xywar-unlocked", this.unlocked.length >= STAGES.length ? "all" : this.unlocked[this.unlocked.length - 1]);
+        }
+        this.setBanner(`${STAGE_BY_ID[this.stage].name} CLEARED`, next ? `UNLOCKED: ${next.name}` : "ALL STAGES COMPLETE", "#ffe14a", 3);
+        this.clearTimer = 2.6;
+        this.status = "stageclear";
+        this.sfx.play("waveClear");
+        this.sfx.play("legendary");
+        this.emit();
+        return;
+      }
       this.setBanner("WAVE CLEAR", `BONUS +${bonus} // +10 HP`, "#4dff88", 1.6);
       this.clearTimer = 1.5;
       this.eShots = [];
@@ -2290,6 +3005,14 @@ export class Engine {
       maxCombo: this.maxCombo,
       character: this.character,
       soundOn: this.sfx.enabled,
+      musicOn: this.music.on,
+      stage: this.stage,
+      stageIndex: Math.max(0, STAGES.findIndex((s) => s.id === this.stage)),
+      stageCount: STAGES.length,
+      wavesPerStage: WAVES_PER_STAGE,
+      endless: this.endless,
+      stageClear: this.stageCleared,
+      unlocked: [...this.unlocked],
       choices: this.choices,
       newBest: this.newBest,
       abilityPct: p.abilityMax > 0 ? 1 - p.abilityCd / p.abilityMax : 1,
@@ -2299,107 +3022,210 @@ export class Engine {
 
   /* ------------------------------ Background layers ------------------------------ */
 
-  private buildDeepLayer() {
+  /** Rebuilds all stage art when the arena changes. */
+  private buildStageLayers() {
+    if (this.stageKey === this.stage && this.parallax.length) return;
+    this.stageKey = this.stage;
+    const def = STAGE_BY_ID[this.stage];
+    this.floorSeed = this.stage.length * 7919 + this.stage.charCodeAt(0);
+    this.deepLayer = this.buildDeepLayer(def);
+    this.floorLayer = this.buildFloorLayer(def);
+    this.parallax = [this.buildParallaxA(def), this.buildParallaxB(def)];
+    this.lamps = [];
+    const cols = [def.palette.accent, def.palette.glow, def.palette.accent];
+    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: A.y + 1, color: cols[i % 3], ph: i * 0.7 });
+    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: AB - 2, color: cols[(i + 1) % 3], ph: i * 0.5 + 2 });
+    for (let i = 0; i < 4; i++) this.lamps.push({ x: A.x + 1, y: A.y + 30 + i * 50, color: cols[i % 3], ph: i });
+    for (let i = 0; i < 4; i++) this.lamps.push({ x: AR - 2, y: A.y + 30 + i * 50, color: cols[(i + 2) % 3], ph: i + 1 });
+    this.motes = Array.from({ length: 40 }, () => ({ x: rand(0, W), y: rand(0, H), s: rand(0.1, 0.25), v: rand(2, 7) }));
+  }
+
+  private buildDeepLayer(def: StageDef) {
     const c = document.createElement("canvas");
     c.width = W + 64;
     c.height = H + 64;
     const g = c.getContext("2d");
     if (!g) return c;
-    g.fillStyle = "#06070d";
+    g.fillStyle = def.palette.deep;
     g.fillRect(0, 0, c.width, c.height);
-    const blobs = [
-      [90, 80, 110, "rgba(79,240,255,0.10)"],
-      [400, 210, 130, "rgba(255,79,216,0.09)"],
-      [300, 60, 80, "rgba(163,92,255,0.08)"],
-      [120, 260, 90, "rgba(255,122,47,0.05)"],
-    ] as const;
-    for (const [x, y, r, col] of blobs) {
+    const p = def.palette;
+    const blobs: [number, number, number, string][] = [
+      [90, 80, 110, p.accent],
+      [400, 210, 130, p.glow],
+      [300, 60, 80, p.accent],
+      [120, 260, 90, p.glow],
+    ];
+    blobs.forEach(([x, y, r, col], i) => {
       const gr = g.createRadialGradient(x, y, 0, x, y, r);
-      gr.addColorStop(0, col);
+      gr.addColorStop(0, hexAlpha(col, 0.14 - i * 0.015));
       gr.addColorStop(1, "rgba(0,0,0,0)");
       g.fillStyle = gr;
       g.fillRect(0, 0, c.width, c.height);
-    }
-    g.fillStyle = "rgba(79,240,255,0.13)";
+    });
+    g.fillStyle = hexAlpha(p.accent, 0.12);
     for (let x = 0; x < c.width; x += 24) g.fillRect(x, 0, 1, c.height);
     for (let y = 0; y < c.height; y += 24) g.fillRect(0, y, c.width, 1);
-    g.fillStyle = "rgba(255,79,216,0.35)";
-    for (let x = 0; x < c.width; x += 24) for (let y = 0; y < c.height; y += 24) if ((x * 7 + y * 3) % 5 === 0) g.fillRect(x - 1, y - 1, 3, 3);
+    g.fillStyle = hexAlpha(p.glow, 0.3);
+    for (let x = 0; x < c.width; x += 24) {
+      for (let y = 0; y < c.height; y += 24) {
+        if ((x * 7 + y * 3) % 5 === 0) g.fillRect(x - 1, y - 1, 3, 3);
+      }
+    }
     return c;
   }
 
-  private buildFloorLayer() {
+  /** Far parallax band: skyline silhouettes or machinery behind the arena. */
+  private buildParallaxA(def: StageDef) {
+    const c = document.createElement("canvas");
+    c.width = W + 120;
+    c.height = H;
+    const g = c.getContext("2d");
+    if (!g) return c;
+    let seed = this.floorSeed + 11;
+    const rnd = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const p = def.palette;
+    for (let x = 0; x < c.width; x += 18) {
+      const h = 26 + Math.floor(rnd() * 74);
+      const y = AB - h;
+      g.fillStyle = hexAlpha(p.floor, 0.9);
+      g.fillRect(x, y, 17, h);
+      g.fillStyle = hexAlpha(p.accent, 0.16);
+      g.fillRect(x, y, 17, 1);
+      // lit windows
+      for (let wy = y + 5; wy < AB - 4; wy += 7) {
+        if (rnd() < 0.34) g.fillStyle = hexAlpha(rnd() < 0.5 ? p.accent : p.glow, 0.55);
+        else g.fillStyle = hexAlpha(p.floorAlt, 0.6);
+        g.fillRect(x + 2, wy, 3, 2);
+        g.fillRect(x + 9, wy, 3, 2);
+      }
+    }
+    return c;
+  }
+
+  /** Near parallax band: pipes, conduits and stage-specific silhouettes. */
+  private buildParallaxB(def: StageDef) {
+    const c = document.createElement("canvas");
+    c.width = W + 120;
+    c.height = H;
+    const g = c.getContext("2d");
+    if (!g) return c;
+    let seed = this.floorSeed + 97;
+    const rnd = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const p = def.palette;
+    for (let i = 0; i < 26; i++) {
+      const x = Math.floor(rnd() * c.width);
+      const y = A.y + Math.floor(rnd() * (A.h - 40));
+      const w = 10 + Math.floor(rnd() * 40);
+      g.fillStyle = hexAlpha(p.floorAlt, 0.85);
+      g.fillRect(x, y, w, 4);
+      g.fillStyle = hexAlpha(p.glow, 0.5);
+      g.fillRect(x + 1, y + 1, Math.max(2, w - 6), 1);
+    }
+    return c;
+  }
+
+  private buildFloorLayer(def: StageDef) {
     const c = document.createElement("canvas");
     c.width = W;
     c.height = H;
     const g = c.getContext("2d");
     if (!g) return c;
-    let seed = 1337;
+    let seed = this.floorSeed;
     const rnd = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       return seed / 4294967296;
     };
+    const p = def.palette;
+    const slip = this.stage === "cryo";
+    const glitch = this.stage === "voidrift";
     for (let y = A.y; y < AB; y += 16) {
       for (let x = A.x; x < AR; x += 16) {
         const alt = (((x - A.x) / 16 + (y - A.y) / 16) & 1) === 0;
-        g.fillStyle = alt ? "rgba(22,26,40,0.86)" : "rgba(26,31,47,0.86)";
+        g.fillStyle = alt ? p.floor : p.floorAlt;
         g.fillRect(x, y, 15, 15);
-        g.fillStyle = "rgba(255,255,255,0.035)";
+        g.fillStyle = "rgba(255,255,255,0.045)";
         g.fillRect(x, y, 15, 1);
-        g.fillStyle = "rgba(0,0,0,0.25)";
+        g.fillStyle = "rgba(0,0,0,0.3)";
         g.fillRect(x, y + 14, 15, 1);
+        if (slip && alt) {
+          // glossy ice sheen
+          g.fillStyle = "rgba(220,245,255,0.13)";
+          g.fillRect(x + 1, y + 2, 12, 1);
+          g.fillRect(x + 3, y + 6, 8, 1);
+        }
+        if (glitch && rnd() < 0.14) {
+          // pulsing glitch seam
+          g.fillStyle = hexAlpha(rnd() < 0.5 ? p.accent : p.glow, 0.22);
+          g.fillRect(x, y + Math.floor(rnd() * 14), 15, 1);
+        }
         if (rnd() < 0.12) {
-          g.fillStyle = "rgba(10,12,20,0.9)";
+          g.fillStyle = "rgba(6,8,14,0.9)";
           g.fillRect(x + 2, y + 2, 2, 2);
           g.fillRect(x + 11, y + 2, 2, 2);
           g.fillRect(x + 2, y + 11, 2, 2);
           g.fillRect(x + 11, y + 11, 2, 2);
         }
-        if (rnd() < 0.05) {
-          g.fillStyle = "rgba(8,10,16,0.95)";
-          for (let i = 0; i < 4; i++) g.fillRect(x + 3, y + 3 + i * 3, 9, 1);
-        }
         if (rnd() < 0.06) {
-          g.fillStyle = "rgba(6,8,12,0.8)";
-          let cx = x + Math.floor(rnd() * 12);
-          let cy = y + Math.floor(rnd() * 12);
-          for (let i = 0; i < 6; i++) {
-            g.fillRect(cx, cy, 1, 1);
-            cx += Math.floor(rnd() * 3) - 1;
-            cy += 1;
-          }
+          g.fillStyle = hexAlpha(p.accent, 0.3);
+          g.fillRect(x + 4 + Math.floor(rnd() * 6), y + 4 + Math.floor(rnd() * 6), 2, 2);
         }
       }
     }
-    // hazard stripes near spawn edges
+    // stage-specific wall dressing
     for (let x = A.x + 2; x < AR - 2; x += 6) {
-      g.fillStyle = "rgba(255,211,77,0.22)";
+      g.fillStyle = hexAlpha(p.accent, 0.2);
       g.fillRect(x, A.y + 1, 3, 2);
       g.fillRect(x, AB - 3, 3, 2);
     }
-    // central target ring
-    g.fillStyle = "rgba(79,240,255,0.08)";
+    g.fillStyle = hexAlpha(p.glow, 0.1);
     for (let a = 0; a < TAU; a += 0.05) {
       g.fillRect(Math.round(W / 2 + Math.cos(a) * 38), Math.round(A.y + A.h / 2 + Math.sin(a) * 38), 1, 1);
       g.fillRect(Math.round(W / 2 + Math.cos(a) * 24), Math.round(A.y + A.h / 2 + Math.sin(a) * 24), 1, 1);
     }
-    // arena frame
-    g.fillStyle = "#0d0f18";
+    g.fillStyle = "#05060a";
     g.fillRect(0, A.y - 2, W, 2);
     g.fillRect(0, AB, W, 2);
     g.fillRect(A.x - 2, A.y, 2, A.h);
     g.fillRect(AR, A.y, 2, A.h);
-    g.fillStyle = "#2a3048";
+    g.fillStyle = p.floorAlt;
     g.fillRect(A.x, A.y - 1, A.w, 1);
-
-    this.lamps = [];
-    const cols = ["#4ff0ff", "#ff4fd8", "#ffd34d"];
-    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: A.y + 1, color: cols[i % 3], ph: i * 0.7 });
-    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: AB - 2, color: cols[(i + 1) % 3], ph: i * 0.5 + 2 });
-    for (let i = 0; i < 4; i++) this.lamps.push({ x: A.x + 1, y: A.y + 30 + i * 50, color: cols[i % 3], ph: i });
-    for (let i = 0; i < 4; i++) this.lamps.push({ x: AR - 2, y: A.y + 30 + i * 50, color: cols[(i + 2) % 3], ph: i + 1 });
-    this.motes = Array.from({ length: 36 }, () => ({ x: rand(0, W), y: rand(0, H), s: rand(0.1, 0.25), v: rand(2, 6) }));
+    g.fillStyle = hexAlpha(p.accent, 0.55);
+    g.fillRect(A.x, A.y - 2, A.w, 1);
     return c;
+  }
+
+  /** Seeds the stage's environmental hazards. */
+  private spawnStageHazards() {
+    const def = STAGE_BY_ID[this.stage];
+    this.hazards = [];
+    for (const kind of def.hazard) {
+      const count = kind === "toxic" ? 4 : kind === "gust" ? 2 : 3;
+      for (let i = 0; i < count; i++) this.addHazard(kind);
+    }
+  }
+
+  private addHazard(kind: HazardKind) {
+    if (this.hazards.length > 14) return;
+    for (let tries = 0; tries < 24; tries++) {
+      const x = rand(A.x + 24, AR - 24);
+      const y = rand(A.y + 24, AB - 24);
+      if (Math.hypot(x - this.player.x, y - this.player.y) < 46) continue;
+      if (this.hazards.some((h) => Math.hypot(h.x - x, h.y - y) < 34)) continue;
+      if (this.crates.some((c) => Math.hypot(c.x - x, c.y - y) < 30)) continue;
+      const spec = HAZARD_SPEC[kind];
+      this.hazards.push({
+        kind, id: this.nextId++, x, y, r: spec.r, hp: spec.hp, maxHp: spec.hp,
+        life: spec.life, max: spec.life, fuse: kind === "vent" ? rand(3, 7) : kind === "icicle" ? rand(2.5, 6) : 0,
+        armed: false, dead: false, flash: 0, seed: rand(0, TAU),
+      });
+      return;
+    }
   }
 
   private buildVignette() {
@@ -2434,6 +3260,9 @@ export class Engine {
     ctx.clip();
     ctx.translate(sx, sy);
 
+    this.drawHazards();
+    this.drawFields();
+    this.drawTurrets();
     this.drawDecals();
     this.drawCrates();
     this.drawPickups();
@@ -2470,10 +3299,60 @@ export class Engine {
   private drawBackground() {
     const ctx = this.ctx;
     const p = this.player;
+    const def = STAGE_BY_ID[this.stage];
     const ox = Math.round(-32 - (p.x - W / 2) * 0.07 + Math.sin(this.time * 0.2) * 3);
     const oy = Math.round(-32 - (p.y - H / 2) * 0.07);
     ctx.drawImage(this.deepLayer, ox, oy);
+    // Two parallax bands with different scroll depth.
+    if (this.parallax[0]) {
+      const bx = Math.round(-60 - (p.x - W / 2) * 0.14);
+      const by = Math.round(-18 - (p.y - H / 2) * 0.1);
+      ctx.globalAlpha = 0.85;
+      ctx.drawImage(this.parallax[0], bx, by);
+      ctx.globalAlpha = 0.6;
+      ctx.drawImage(this.parallax[1], Math.round(-60 - (p.x - W / 2) * 0.26), Math.round(-10 - (p.y - H / 2) * 0.16));
+      ctx.globalAlpha = 1;
+    }
     ctx.drawImage(this.floorLayer, 0, 0);
+    // Stage lighting tint over the arena.
+    ctx.fillStyle = def.palette.tint;
+    ctx.fillRect(0, 0, W, H);
+    if (this.stage === "spire") {
+      // Rain streaks plus lightning flashes.
+      this.lightning -= 0.016;
+      if (this.lightning <= 0 && Math.random() < 0.004) this.lightning = 0.14;
+      if (this.lightning > 0) {
+        ctx.fillStyle = `rgba(200,215,255,${0.32 * Math.min(1, this.lightning / 0.14)})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+      ctx.strokeStyle = "rgba(180,205,255,0.5)";
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 34; i++) {
+        const rx = (this.time * 130 + i * 61) % (W + 40) - 20;
+        const ry = (this.time * 460 + i * 97) % (H + 30);
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - 3, ry + 9);
+        ctx.stroke();
+      }
+    }
+    if (this.stage === "magma") {
+      // Drifting embers rising from below.
+      for (let i = 0; i < 18; i++) {
+        const ex = (Math.sin(this.time * 0.6 + i) * 60 + i * 27) % W;
+        const ey = AB - ((this.time * 26 + i * 43) % (A.h + 20));
+        ctx.fillStyle = i % 3 ? "#ff7a2f" : "#ffd34d";
+        ctx.fillRect(Math.round(ex), Math.round(ey), 1, 2);
+      }
+    }
+    if (this.stage === "voidrift") {
+      // Slow glitch bands sweeping the screen.
+      for (let i = 0; i < 3; i++) {
+        const gy = Math.round((this.time * 40 + i * 90) % H);
+        ctx.fillStyle = i % 2 ? "rgba(255,79,216,0.07)" : "rgba(255,225,74,0.06)";
+        ctx.fillRect(0, gy, W, 2);
+      }
+    }
     for (const l of this.lamps) {
       const pulse = 0.55 + 0.45 * Math.sin(this.time * 2.2 + l.ph);
       ctx.globalAlpha = 0.18 * pulse;
@@ -2543,6 +3422,175 @@ export class Engine {
     ctx.fillText(t, Math.round(x) + 1, Math.round(y) + 1);
     ctx.fillStyle = color;
     ctx.fillText(t, Math.round(x), Math.round(y));
+  }
+
+  private drawHazards() {
+    const ctx = this.ctx;
+    for (const h of this.hazards) {
+      if (h.kind === "toxic") {
+        const t = h.max > 0 ? h.life / h.max : 1;
+        ctx.globalAlpha = 0.42 * (h.max > 0 ? Math.min(1, t * 3) : 1);
+        ctx.fillStyle = "#5c9c1f";
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, h.r, 0, TAU);
+        ctx.fill();
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = "#a8ff3d";
+        for (let i = 0; i < 6; i++) {
+          const a = h.seed + i * 1.05 + this.time * 0.6;
+          ctx.fillRect(Math.round(h.x + Math.cos(a) * h.r * 0.6), Math.round(h.y + Math.sin(a) * h.r * 0.6), 2, 2);
+        }
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      if (h.kind === "well") {
+        ctx.globalAlpha = 0.25;
+        this.pixelCircle(h.x, h.y, h.r * (0.8 + 0.2 * Math.sin(this.time * 4)), "#a35cff", 1);
+        ctx.globalAlpha = 0.55;
+        this.pixelCircle(h.x, h.y, h.r * 0.4, "#f0d9ff", 1);
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      if (h.kind === "gust") {
+        ctx.globalAlpha = 0.18;
+        for (let i = 0; i < 5; i++) {
+          const gy = Math.round(h.y + Math.sin(this.time * 2 + i) * 10);
+          this.pixelLine(A.x + i * 90, gy, A.x + i * 90 + 60, gy, "#cfd8ff", 1, 4, (this.time * 14) % 4);
+        }
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      if (h.kind === "icicle") {
+        // Telegraph: shadow grows, then a warning line flashes.
+        if (h.armed) {
+          const blink = Math.floor(this.time * 16) % 2 === 0;
+          ctx.globalAlpha = 0.3 + (h.fuse > 0.4 ? 0.15 : 0.4);
+          if (blink) {
+            this.pixelLine(h.x - 7, A.y, h.x - 7, h.y, "#ff2a4a", 1, 3);
+            this.pixelLine(h.x + 7, A.y, h.x + 7, h.y, "#ff2a4a", 1, 3);
+          }
+          ctx.fillStyle = "rgba(150,200,255,0.35)";
+          ctx.fillRect(Math.round(h.x - 7), Math.round(h.y - 2), 15, 4);
+          ctx.globalAlpha = 1;
+        } else {
+          ctx.globalAlpha = 0.25;
+          ctx.fillStyle = "#7fd8ff";
+          ctx.fillRect(Math.round(h.x - 3), Math.round(h.y - 3), 7, 3);
+          ctx.globalAlpha = 1;
+        }
+        continue;
+      }
+      if (h.kind === "vent") {
+        ctx.fillStyle = "#3a1a12";
+        ctx.fillRect(Math.round(h.x - h.r), Math.round(h.y - h.r), h.r * 2, h.r * 2);
+        ctx.fillStyle = "#ff7a2f";
+        ctx.fillRect(Math.round(h.x - h.r + 2), Math.round(h.y - h.r + 2), h.r * 2 - 4, h.r * 2 - 4);
+        ctx.fillStyle = "#ffd34d";
+        ctx.fillRect(Math.round(h.x - 3), Math.round(h.y - 3), 6, 6);
+        if (h.armed) {
+          const blink = Math.floor(this.time * 18) % 2 === 0;
+          ctx.globalAlpha = blink ? 0.8 : 0.3;
+          this.pixelCircle(h.x, h.y, h.r + 3 + Math.sin(this.time * 14) * 2, "#ff3b2f", 1);
+          ctx.globalAlpha = 1;
+          this.text("ERUPT", h.x, h.y - h.r - 10, "#ff6b4a", 6, "center");
+        }
+        continue;
+      }
+      const spr = hazardSprite(h.kind, h.flash > 0);
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillRect(Math.round(h.x - h.r), Math.round(h.y + h.r - 1), h.r * 2, 2);
+      this.sprite(spr, h.x, h.y);
+      if (h.kind === "barrel" && h.maxHp > 1) {
+        const w = 12;
+        ctx.fillStyle = "#0a0b10";
+        ctx.fillRect(Math.round(h.x - w / 2), Math.round(h.y - h.r - 6), w, 2);
+        ctx.fillStyle = "#ff8c3d";
+        ctx.fillRect(Math.round(h.x - w / 2), Math.round(h.y - h.r - 6), Math.ceil(w * Math.max(0, h.hp / h.maxHp)), 1);
+      }
+    }
+  }
+
+  private drawTurrets() {
+    const ctx = this.ctx;
+    for (const t of this.turrets) {
+      if (t.life < 1.5 && Math.floor(this.time * 8) % 2 === 0) continue;
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillRect(Math.round(t.x - 6), Math.round(t.y + 5), 13, 2);
+      this.sprite(turretSprite(t.zap > 0 ? 1 : 0), t.x, t.y);
+      ctx.fillStyle = "#9d7dff";
+      ctx.fillRect(Math.round(t.x), Math.round(t.y - 9), 1, 2);
+      if (t.zap > 0) {
+        const x2 = t.x + Math.cos(t.ang) * 60;
+        const y2 = t.y + Math.sin(t.ang) * 60;
+        ctx.globalCompositeOperation = "lighter";
+        this.pixelLine(t.x, t.y, x2, y2, "#8af7ff", 2, 2);
+        this.pixelLine(t.x, t.y, x2, y2, "#ffffff", 1, 1);
+        ctx.globalCompositeOperation = "source-over";
+      }
+      const w = 14;
+      ctx.fillStyle = "#0a0b10";
+      ctx.fillRect(Math.round(t.x - w / 2), Math.round(t.y - 13), w, 2);
+      ctx.fillStyle = "#9d7dff";
+      ctx.fillRect(Math.round(t.x - w / 2), Math.round(t.y - 13), Math.ceil(w * Math.max(0, t.life / 16)), 1);
+    }
+  }
+
+  private drawFields() {
+    const ctx = this.ctx;
+    if (this.timeField.t > 0) {
+      const f = this.timeField;
+      const a = Math.min(0.4, f.t / 3.5 * 0.4);
+      ctx.globalAlpha = a;
+      this.pixelCircle(f.x, f.y, f.r, "#4fd8ff", 2);
+      this.pixelCircle(f.x, f.y, f.r * 0.72, "#c06bff", 1);
+      ctx.globalAlpha = a * 0.35;
+      ctx.fillStyle = "#4fd8ff";
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    if (this.barrier.t > 0) {
+      const b = this.barrier;
+      const blink = b.t < 1 && Math.floor(this.time * 10) % 2 === 0;
+      ctx.globalAlpha = blink ? 0.35 : 0.75;
+      for (let x = b.x1; x < b.x2; x += 3) {
+        const h = 4 + Math.sin(this.time * 8 + x) * 2;
+        ctx.fillStyle = "#ffd34d";
+        ctx.fillRect(Math.round(x), Math.round(b.y - h / 2), 2, Math.round(h));
+        ctx.fillStyle = "#fff6d0";
+        ctx.fillRect(Math.round(x), Math.round(b.y), 2, 1);
+      }
+      ctx.globalAlpha = 1;
+    }
+    const o = this.orbital;
+    if (o.t >= 0) {
+      // Painted crosshair, then the crossed X/Y beams.
+      if (o.phase === 0) {
+        const p = 1 - o.t / 1.05;
+        ctx.globalAlpha = 0.5 + 0.5 * Math.sin(this.time * 20);
+        this.pixelLine(o.x - 10, o.y - 10, o.x + 10, o.y + 10, "#ff4fd8", 1, 2);
+        this.pixelLine(o.x + 10, o.y - 10, o.x - 10, o.y + 10, "#4ff0ff", 1, 2);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(Math.round(o.x), Math.round(o.y), 2, 2);
+        ctx.globalAlpha = p;
+        this.pixelCircle(o.x, o.y, 16 * (1 - p) + 6, "#ffe14a", 1);
+        ctx.globalAlpha = 1;
+      } else {
+        const a = Math.min(1, o.t / 1.1);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = a * 0.85;
+        for (const sign of [1, -1]) {
+          const dx = sign * 0.6 * 400;
+          const dy = sign * 0.8 * 400;
+          this.pixelLine(o.x - dx, o.y - dy, o.x + dx, o.y + dy, "#ff4fd8", 11, 2);
+          this.pixelLine(o.x - dx, o.y - dy, o.x + dx, o.y + dy, "#ffffff", 4, 1);
+        }
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+    }
   }
 
   private drawDecals() {
@@ -3087,7 +4135,10 @@ export class Engine {
 
     // score / wave
     this.text(String(this.score).padStart(7, "0"), 420, 3, "#ffffff", 10, "right");
-    this.text(`WAVE ${this.wave}`, 420, 15, this.wave % 5 === 0 ? "#ff3355" : "#4ff0ff", 7, "right");
+    this.text(
+      `${this.endless ? "ENDLESS" : `ST ${STAGES.findIndex((s) => s.id === this.stage) + 1}`} · W${this.wave}`,
+      420, 15, this.wave % WAVES_PER_STAGE === 0 ? "#ff3355" : "#4ff0ff", 7, "right",
+    );
     if (this.streak < 2) this.text(`BEST ${Math.max(this.best, this.score)}`, 384, 15, "#6a7488", 6, "right");
 
     // buttons
@@ -3161,40 +4212,43 @@ export class Engine {
     }
     this.text(label, 152, by + 11, "#e8f0f8", 6, "right");
 
-    const slotX = 158;
+    const slotX = 156;
+    const slotW = Math.floor((W - slotX - 4) / WEAPONS.length);
     for (let i = 0; i < WEAPONS.length; i++) {
       const wd = WEAPONS[i];
       const si = this.inv[wd.id];
-      const x = slotX + i * 26;
+      const x = slotX + i * slotW;
       const isCur = wd.id === this.current;
       const col = RARITY[wd.rarity].color;
       ctx.fillStyle = isCur ? "#232a40" : "#11141f";
-      ctx.fillRect(x, by + 3, 24, 21);
+      ctx.fillRect(x, by + 3, slotW - 1, 21);
       if (isCur) {
         ctx.fillStyle = col;
-        ctx.fillRect(x, by + 3, 24, 1);
-        ctx.fillRect(x, by + 23, 24, 1);
+        ctx.fillRect(x, by + 3, slotW - 1, 1);
+        ctx.fillRect(x, by + 23, slotW - 1, 1);
         ctx.fillRect(x, by + 3, 1, 21);
-        ctx.fillRect(x + 23, by + 3, 1, 21);
+        ctx.fillRect(x + slotW - 2, by + 3, 1, 21);
       } else if (si.owned) {
         ctx.fillStyle = col;
         ctx.globalAlpha = 0.6;
-        ctx.fillRect(x, by + 23, 24, 1);
+        ctx.fillRect(x, by + 23, slotW - 1, 1);
         ctx.globalAlpha = 1;
       }
       const icon = weaponSprite(wd.id, 1);
       const empty = si.owned && wd.ammo > 0 && si.ammo <= 0;
       ctx.globalAlpha = si.owned ? (empty ? 0.35 : 1) : 0.12;
-      const scale = icon.width > 22 ? 0.5 : 1;
-      if (scale === 1) ctx.drawImage(icon, Math.round(x + 12 - icon.width / 2), Math.round(by + 14 - icon.height / 2));
-      else ctx.drawImage(icon, Math.round(x + 12 - icon.width / 4), Math.round(by + 14 - icon.height / 4), Math.round(icon.width / 2), Math.round(icon.height / 2));
+      // Scale any sprite down to fit the compact slot.
+      const maxW = slotW - 5;
+      const k = Math.min(1, maxW / icon.width, 20 / icon.height);
+      const dw = Math.max(4, Math.round(icon.width * k));
+      const dh = Math.max(4, Math.round(icon.height * k));
+      ctx.drawImage(icon, Math.round(x + (slotW - 1 - dw) / 2), Math.round(by + 13 - dh / 2), dw, dh);
       ctx.globalAlpha = 1;
-      const keyLabel = i < 9 ? String(i + 1) : i === 9 ? "0" : i === 10 ? "-" : "=";
-      this.text(keyLabel, x + 2, by + 3, si.owned ? "#aab4c8" : "#3a4260", 5);
-      if (si.owned && si.tier > 1) this.text("+".repeat(si.tier - 1), x + 22, by + 3, col, 5, "right");
+      if (isCur) this.text(String(wd.slot), x + 2, by + 3, "#aab4c8", 5);
+      if (si.owned && si.tier > 1) this.text("+".repeat(si.tier - 1), x + slotW - 3, by + 3, col, 5, "right");
       if (si.overheated) {
         ctx.fillStyle = "#ff3355";
-        ctx.fillRect(x + 1, by + 21, 22, 2);
+        ctx.fillRect(x + 1, by + 21, slotW - 3, 2);
       }
     }
   }

@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PixelText, SpriteCanvas } from "./components/Pixel";
-import { CHARACTER_LIST, CHARACTERS, RARITY, WEAPONS, WEAPON_BY_ID } from "./game/data";
+import { CHARACTER_LIST, CHARACTERS, RARITY, STAGES, WEAPONS, WEAPON_BY_ID } from "./game/data";
 import { Engine } from "./game/Engine";
-import { characterSprite, iconSprite, weaponSprite } from "./game/sprites";
-import type { CharacterId, GameSnapshot, WeaponId } from "./game/types";
+import { characterSprite, hazardSprite, iconSprite, weaponSprite } from "./game/sprites";
+import type { CharacterId, GameSnapshot, Rarity, WeaponId } from "./game/types";
 
 const LOGO_COLORS = ["#38f3ff", "#ff4fd8", "#fff3c4", "#ffe14a", "#ffb53d"];
 const PAUSE_COLORS = ["#4ff0ff"];
 const OVER_COLORS = ["#ff3355"];
+const CLEAR_COLORS = ["#ffe14a"];
 
 const initial: GameSnapshot = {
-  status: "menu", score: 0, best: 0, wave: 1, kills: 0, maxCombo: 0,
-  character: "vector", soundOn: true, choices: [], newBest: false, abilityPct: 1, weaponsOwned: 1,
+  status: "menu", score: 0, best: 0, wave: 1, stage: "foundry", stageIndex: 0, stageCount: STAGES.length,
+  wavesPerStage: 5, endless: false, stageClear: false, unlocked: ["foundry"], kills: 0, maxCombo: 0,
+  character: "vector", soundOn: true, musicOn: true, choices: [], newBest: false, abilityPct: 1, weaponsOwned: 1,
 };
 
 function useMedia(query: string) {
@@ -29,13 +31,12 @@ function useMedia(query: string) {
 const useCoarsePointer = () => useMedia("(any-pointer: coarse)");
 const usePortrait = () => useMedia("(orientation: portrait)");
 
-/** Reusable virtual stick. Reports a normalized -1..1 vector while held. */
+/* ---------------------------------------------------------------- */
+/* Small presentational helpers                                      */
+/* ---------------------------------------------------------------- */
+
 function Stick({
-  label,
-  hint,
-  accent,
-  onChange,
-  onEnd,
+  label, hint, accent, onChange, onEnd,
 }: {
   label: string;
   hint?: string;
@@ -74,25 +75,16 @@ function Stick({
       onPointerDown={(e) => {
         e.preventDefault();
         id.current = e.pointerId;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          /* synthetic events may not support capture */
-        }
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* synthetic */ }
         drag(e);
       }}
-      onPointerMove={(e) => {
-        if (id.current === e.pointerId) drag(e);
-      }}
+      onPointerMove={(e) => { if (id.current === e.pointerId) drag(e); }}
       onPointerUp={release}
       onPointerCancel={release}
       onLostPointerCapture={release}
     >
       <div className="stick-ring" aria-hidden="true" />
-      <div
-        className="stick-knob"
-        style={{ transform: `translate(calc(-50% + ${pos.x}px), calc(-50% + ${pos.y}px))` }}
-      />
+      <div className="stick-knob" style={{ transform: `translate(calc(-50% + ${pos.x}px), calc(-50% + ${pos.y}px))` }} />
       <span className="stick-label">{label}</span>
       {hint && <span className="stick-hint">{hint}</span>}
     </div>
@@ -104,9 +96,7 @@ function StatBar({ label, value, color }: { label: string; value: number; color:
     <div className="stat-row">
       <span>{label}</span>
       <div className="stat-track">
-        {Array.from({ length: 6 }, (_, i) => (
-          <i key={i} style={{ background: i < value ? color : undefined }} />
-        ))}
+        {Array.from({ length: 6 }, (_, i) => <i key={i} style={{ background: i < value ? color : undefined }} />)}
       </div>
     </div>
   );
@@ -120,16 +110,76 @@ function SmallLogo() {
   );
 }
 
+/* ---------------------------------------------------------------- */
+/* Stage Select                                                      */
+/* ---------------------------------------------------------------- */
+
+function StageCard({
+  index, unlocked, active, progress, onSelect,
+}: {
+  index: number;
+  unlocked: boolean;
+  active: boolean;
+  progress: number;
+  onSelect: () => void;
+}) {
+  const s = STAGES[index];
+  const bossUnlocked = progress >= 5;
+  return (
+    <button
+      type="button"
+      className={`stage-card ${active ? "active" : ""} ${unlocked ? "" : "locked"}`}
+      style={{
+        "--accent": s.palette.accent,
+        "--glow": s.palette.glow,
+        "--floor": s.palette.floor,
+        animationDelay: `${index * 45}ms`,
+      } as React.CSSProperties}
+      onClick={onSelect}
+      disabled={!unlocked}
+      aria-pressed={active}
+      aria-label={`${s.name}, ${unlocked ? "unlocked" : "locked"}, boss ${s.bossName}`}
+    >
+      <div className="stage-art" aria-hidden="true">
+        <div className="stage-art-grid" />
+        <SpriteCanvas source={hazardSprite(s.hazard[0], false)} scale={4} className="stage-hazard" />
+      </div>
+      <div className="stage-head">
+        <span className="stage-num">ST {String(index + 1).padStart(2, "0")}</span>
+        <span className="stage-name">{s.name}</span>
+      </div>
+      <div className="stage-sub">{s.sub}</div>
+      <div className="stage-boss">BOSS: {s.bossName}</div>
+      <div className="stage-hazards">
+        {s.hazard.slice(0, 2).map((h) => <span key={h}>{h.toUpperCase()}</span>)}
+      </div>
+      <div className="stage-progress">
+        {Array.from({ length: 5 }, (_, i) => (
+          <i key={i} className={i < progress ? "done" : bossUnlocked && i === 4 ? "boss" : ""} />
+        ))}
+      </div>
+      {!unlocked && <div className="stage-lock">🔒 LOCKED</div>}
+      {active && <div className="stage-picked">SELECTED</div>}
+    </button>
+  );
+}
+
+/* ---------------------------------------------------------------- */
+/* Main App                                                          */
+/* ---------------------------------------------------------------- */
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const [snap, setSnap] = useState<GameSnapshot>(initial);
   const [preview, setPreview] = useState<WeaponId>("pistol");
+  const [rarityFilter, setRarityFilter] = useState<Rarity | "all">("all");
+  const [charPage, setCharPage] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const coarse = useCoarsePointer();
   const portrait = usePortrait();
 
-  // Held in portrait on a phone: pause and ask the player to rotate.
   const showRotate = coarse && portrait;
   useEffect(() => {
     if (showRotate && snap.status === "playing") engineRef.current?.togglePause();
@@ -140,9 +190,7 @@ export default function App() {
     try {
       if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
       else if (el?.requestFullscreen) void el.requestFullscreen().catch(() => undefined);
-    } catch {
-      /* fullscreen not allowed */
-    }
+    } catch { /* fullscreen optional */ }
   }, []);
 
   useEffect(() => {
@@ -158,7 +206,6 @@ export default function App() {
     };
   }, [toggleFullscreen]);
 
-  // Release the virtual sticks whenever play is interrupted (pause / upgrade).
   useEffect(() => {
     if (snap.status === "playing") return;
     const e = engineRef.current;
@@ -168,15 +215,25 @@ export default function App() {
     e.setTouchFire(false);
   }, [snap.status]);
 
-  const engine = () => engineRef.current;
-  const focusCanvas = () => window.setTimeout(() => canvasRef.current?.focus(), 0);
+  const eng = () => engineRef.current;
   const play = () => {
-    engine()?.start();
-    focusCanvas();
+    eng()?.start();
+    window.setTimeout(() => canvasRef.current?.focus(), 0);
+  };
+  const playEndless = () => {
+    eng()?.startEndless();
+    window.setTimeout(() => canvasRef.current?.focus(), 0);
   };
 
   const pw = WEAPON_BY_ID[preview];
   const char = CHARACTERS[snap.character];
+  const charPages = Math.ceil(CHARACTER_LIST.length / 4);
+  const shownChars = CHARACTER_LIST.slice(charPage * 4, charPage * 4 + 4);
+  const weapons = useMemo(
+    () => (rarityFilter === "all" ? WEAPONS : WEAPONS.filter((w) => w.rarity === rarityFilter)),
+    [rarityFilter],
+  );
+  const stageProgress = snap.endless ? 5 : Math.min(snap.wavesPerStage, snap.wave - 1);
 
   return (
     <div className="xy-root" ref={rootRef} onContextMenu={(e) => e.preventDefault()}>
@@ -192,34 +249,93 @@ export default function App() {
         <div className="scanlines" aria-hidden="true" />
       </div>
 
+      {/* ---------------- MENU: STAGES ---------------- */}
       {snap.status === "menu" && (
         <div className="overlay menu-overlay">
           <div className="menu-wrap">
             <header className="menu-head">
               <PixelText text="X Y WAR" scale={9} colors={LOGO_COLORS} className="logo" label="X Y War" />
-              <p className="tagline">12 WILD WEAPONS · 4 HEROES · ENDLESS PIXEL WARFARE</p>
+              <p className="tagline">20 WEAPONS · 8 HEROES · 6 STAGES · ENDLESS</p>
               <div className="menu-actions">
-                <button className="btn btn-play" type="button" onClick={play}>
-                  ▶ PLAY
-                </button>
-                <button className="btn btn-ghost" type="button" onClick={() => engine()?.toggleSound()} aria-pressed={!snap.soundOn}>
-                  <SpriteCanvas source={iconSprite(snap.soundOn ? "sound" : "mute")} scale={2} />
-                  {snap.soundOn ? "SOUND ON" : "MUTED"}
-                </button>
-                <button className="btn btn-ghost" type="button" onClick={toggleFullscreen}>
-                  <SpriteCanvas source={iconSprite("full")} scale={2} />
-                  FULLSCREEN
-                </button>
+                <button className="btn btn-play" type="button" onClick={play}>▶ START STAGE</button>
+                <button className="btn btn-endless" type="button" onClick={playEndless}>∞ ENDLESS</button>
+                <button className="btn btn-ghost" type="button" onClick={() => setSettingsOpen((v) => !v)}>⚙ SETTINGS</button>
               </div>
               <div className="best-score">
                 BEST SCORE <b>{snap.best.toLocaleString()}</b>
               </div>
+              {settingsOpen && (
+                <div className="settings-panel">
+                  <button
+                    className="btn btn-ghost sm"
+                    type="button"
+                    onClick={() => eng()?.toggleSound()}
+                    aria-pressed={!snap.soundOn}
+                  >
+                    <SpriteCanvas source={iconSprite(snap.soundOn ? "sound" : "mute")} scale={2} />
+                    SFX {snap.soundOn ? "ON" : "OFF"}
+                  </button>
+                  <button
+                    className="btn btn-ghost sm"
+                    type="button"
+                    onClick={() => eng()?.toggleMusic()}
+                    aria-pressed={!snap.musicOn}
+                  >
+                    ♪ MUSIC {snap.musicOn ? "ON" : "OFF"}
+                  </button>
+                  <button
+                    className="btn btn-ghost sm"
+                    type="button"
+                    onClick={toggleFullscreen}
+                  >
+                    <SpriteCanvas source={iconSprite("full")} scale={2} />
+                    FULLSCREEN
+                  </button>
+                  <button
+                    className="btn btn-ghost sm warn"
+                    type="button"
+                    onClick={() => eng()?.unlockAllStages(snap.unlocked.length < STAGES.length)}
+                  >
+                    ★ UNLOCK ALL {snap.unlocked.length >= STAGES.length ? "(ON)" : "(OFF)"}
+                  </button>
+                </div>
+              )}
             </header>
 
             <section className="panel">
-              <h2 className="panel-title"><span>01</span> SELECT CHARACTER</h2>
+              <h2 className="panel-title">
+                <span>01</span> SELECT STAGE
+                <small className="panel-hint">
+                  {snap.unlocked.length}/{STAGES.length} UNLOCKED
+                </small>
+              </h2>
+              <div className="stage-scroll">
+                {STAGES.map((s, i) => (
+                  <StageCard
+                    key={s.id}
+                    index={i}
+                    unlocked={snap.unlocked.includes(s.id)}
+                    active={snap.stage === s.id}
+                    progress={snap.stage === s.id ? stageProgress : snap.unlocked.includes(s.id) ? 5 : 0}
+                    onSelect={() => eng()?.setStage(s.id)}
+                  />
+                ))}
+              </div>
+            </section>
+
+            <section className="panel">
+              <h2 className="panel-title">
+                <span>02</span> SELECT CHARACTER
+                {charPages > 1 && (
+                  <small className="pager">
+                    <button type="button" onClick={() => setCharPage((p) => (p - 1 + charPages) % charPages)} aria-label="Previous heroes">◀</button>
+                    {charPage + 1}/{charPages}
+                    <button type="button" onClick={() => setCharPage((p) => (p + 1) % charPages)} aria-label="More heroes">▶</button>
+                  </small>
+                )}
+              </h2>
               <div className="char-grid">
-                {CHARACTER_LIST.map((c) => {
+                {shownChars.map((c) => {
                   const selected = c.id === snap.character;
                   return (
                     <button
@@ -227,7 +343,7 @@ export default function App() {
                       type="button"
                       className={`char-card ${selected ? "selected" : ""}`}
                       style={{ "--accent": c.palette.m } as React.CSSProperties}
-                      onClick={() => engine()?.setCharacter(c.id as CharacterId)}
+                      onClick={() => eng()?.setCharacter(c.id as CharacterId)}
                       aria-pressed={selected}
                     >
                       <div className="char-portrait">
@@ -235,7 +351,7 @@ export default function App() {
                       </div>
                       <div className="char-name">{c.name}</div>
                       <div className="char-role">{c.role}</div>
-                      <StatBar label="HP" value={Math.round(c.hp / 25)} color="#4dff88" />
+                      <StatBar label="HP" value={Math.round(c.hp / 28)} color="#4dff88" />
                       <StatBar label="SPD" value={Math.round((c.speed - 50) / 7)} color="#4ff0ff" />
                       <StatBar label="CRT" value={Math.max(1, Math.round(c.crit * 25))} color="#ffe14a" />
                       <p className="char-perk">{c.perk}</p>
@@ -250,10 +366,28 @@ export default function App() {
             </section>
 
             <section className="panel">
-              <h2 className="panel-title"><span>02</span> WEAPON ARSENAL</h2>
+              <h2 className="panel-title">
+                <span>03</span> WEAPON ARSENAL
+                <small className="filters">
+                  {(["all", "common", "rare", "epic", "legendary"] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className={`chip ${rarityFilter === r ? "on" : ""}`}
+                      style={r !== "all" ? ({ "--rc": RARITY[r].color } as React.CSSProperties) : undefined}
+                      onClick={() => {
+                        setRarityFilter(r);
+                        setPreview(weapons[0]?.id ?? "pistol");
+                      }}
+                    >
+                      {r === "all" ? "ALL 20" : RARITY[r].label}
+                    </button>
+                  ))}
+                </small>
+              </h2>
               <div className="arsenal">
                 <div className="weapon-grid">
-                  {WEAPONS.map((w) => (
+                  {weapons.map((w) => (
                     <button
                       key={w.id}
                       type="button"
@@ -282,51 +416,90 @@ export default function App() {
                       <span>RATE <b>{(1 / pw.rate).toFixed(1)}/s</b></span>
                       <span>{pw.heat ? "HEAT" : "AMMO"} <b>{pw.heat ? "COOLS" : pw.ammo || "∞"}</b></span>
                     </div>
-                    <small>Start with the Pulse Pistol. Break crates and defeat elites and bosses to find more. Collect duplicates to raise tiers I → III.</small>
+                    <small>
+                      Start with the Pulse Pistol. Break crates, elite drops and bosses give you more.
+                      Collect duplicates to raise tiers I → III.
+                    </small>
                   </div>
                 </div>
               </div>
             </section>
 
             <section className="panel controls-panel">
-              <h2 className="panel-title"><span>03</span> CONTROLS</h2>
+              <h2 className="panel-title"><span>04</span> CONTROLS</h2>
               <div className="controls-grid">
                 <span><kbd>WASD</kbd>/<kbd>↑↓←→</kbd> Move</span>
                 <span><kbd>MOUSE</kbd> Aim + hold to shoot</span>
                 <span><kbd>J</kbd> Shoot with auto-aim</span>
                 <span><kbd>1-9</kbd> <kbd>Q</kbd>/<kbd>E</kbd> <kbd>WHEEL</kbd> Switch weapon</span>
                 <span><kbd>SPACE</kbd>/<kbd>SHIFT</kbd> Ability</span>
-                <span><kbd>P</kbd>/<kbd>ESC</kbd> Pause · <kbd>M</kbd> Mute · <kbd>F</kbd> Fullscreen</span>
+                <span><kbd>P</kbd>/<kbd>ESC</kbd> Pause · <kbd>M</kbd> SFX · <kbd>N</kbd> Music · <kbd>F</kbd> Fullscreen</span>
               </div>
-              <p className="touch-note">Touch: left stick to move · FIRE uses auto-aim · ABILITY and SWAP buttons.</p>
+              <p className="touch-note">
+                Touch: left stick moves, right stick aims and auto-fires. Ability / SWAP / Pause buttons on the right.
+              </p>
             </section>
           </div>
         </div>
       )}
 
+      {/* ---------------- PAUSED ---------------- */}
       {snap.status === "paused" && (
         <div className="overlay center-overlay">
           <div className="modal">
             <SmallLogo />
             <PixelText text="PAUSED" scale={6} colors={PAUSE_COLORS} className="modal-title" />
             <div className="modal-stats">
+              <span>STAGE <b>{snap.stageIndex + 1}</b></span>
               <span>WAVE <b>{snap.wave}</b></span>
               <span>SCORE <b>{snap.score.toLocaleString()}</b></span>
               <span>KILLS <b>{snap.kills}</b></span>
             </div>
             <div className="modal-actions">
-              <button className="btn btn-play" type="button" onClick={() => { engine()?.togglePause(); focusCanvas(); }}>▶ RESUME</button>
+              <button className="btn btn-play" type="button" onClick={() => { eng()?.togglePause(); window.setTimeout(() => canvasRef.current?.focus(), 0); }}>▶ RESUME</button>
               <button className="btn btn-ghost" type="button" onClick={play}>↻ RESTART</button>
-              <button className="btn btn-ghost" type="button" onClick={() => engine()?.toggleSound()}>
-                {snap.soundOn ? "MUTE SOUND" : "UNMUTE"}
-              </button>
-              <button className="btn btn-ghost" type="button" onClick={() => engine()?.quitToMenu()}>MAIN MENU</button>
+              <button className="btn btn-ghost" type="button" onClick={() => eng()?.toggleSound()}>SFX {snap.soundOn ? "OFF" : "ON"}</button>
+              <button className="btn btn-ghost" type="button" onClick={() => eng()?.toggleMusic()}>MUSIC {snap.musicOn ? "OFF" : "ON"}</button>
+              <button className="btn btn-ghost wide" type="button" onClick={() => eng()?.quitToMenu()}>MAIN MENU</button>
             </div>
             <small className="hint">PRESS P OR ESC TO RESUME</small>
           </div>
         </div>
       )}
 
+      {/* ---------------- STAGE CLEAR ---------------- */}
+      {snap.status === "stageclear" && (
+        <div className="overlay center-overlay gold">
+          <div className="modal">
+            <SmallLogo />
+            <PixelText text="STAGE CLEAR" scale={6} colors={CLEAR_COLORS} className="modal-title" />
+            <div className="stage-clear-name" style={{ color: STAGES[snap.stageIndex].palette.accent }}>
+              {STAGES[snap.stageIndex].name} · {STAGES[snap.stageIndex].bossName} DEFEATED
+            </div>
+            <div className="final-score">{snap.score.toLocaleString()}</div>
+            <div className="modal-stats">
+              <span>WAVES <b>{snap.wavesPerStage}</b></span>
+              <span>KILLS <b>{snap.kills}</b></span>
+              <span>MAX COMBO <b>{snap.maxCombo}</b></span>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="btn btn-play"
+                type="button"
+                disabled={snap.stageIndex + 1 >= snap.stageCount}
+                onClick={() => { eng()?.nextStage(); window.setTimeout(() => canvasRef.current?.focus(), 0); }}
+              >
+                {snap.stageIndex + 1 >= snap.stageCount ? "★ ALL CLEAR" : "▶ NEXT STAGE"}
+              </button>
+              <button className="btn btn-ghost" type="button" onClick={play}>↻ REPLAY</button>
+              <button className="btn btn-ghost wide" type="button" onClick={() => eng()?.quitToMenu()}>MAIN MENU</button>
+            </div>
+            <small className="hint">PROGRESS SAVED LOCALLY</small>
+          </div>
+        </div>
+      )}
+
+      {/* ---------------- GAME OVER ---------------- */}
       {snap.status === "gameover" && (
         <div className="overlay center-overlay danger">
           <div className="modal">
@@ -335,20 +508,21 @@ export default function App() {
             {snap.newBest && <div className="new-best">★ NEW BEST SCORE ★</div>}
             <div className="final-score">{snap.score.toLocaleString()}</div>
             <div className="modal-stats">
+              <span>STAGE <b>{snap.stageIndex + 1}</b></span>
               <span>WAVE <b>{snap.wave}</b></span>
               <span>KILLS <b>{snap.kills}</b></span>
-              <span>MAX COMBO <b>{snap.maxCombo}</b></span>
               <span>BEST <b>{snap.best.toLocaleString()}</b></span>
             </div>
             <div className="modal-actions">
-              <button className="btn btn-play" type="button" onClick={play}>▶ PLAY AGAIN</button>
-              <button className="btn btn-ghost" type="button" onClick={() => engine()?.quitToMenu()}>CHANGE HERO</button>
+              <button className="btn btn-play" type="button" onClick={play}>▶ TRY AGAIN</button>
+              <button className="btn btn-ghost wide" type="button" onClick={() => eng()?.quitToMenu()}>MAIN MENU</button>
             </div>
             <small className="hint">PRESS ENTER TO REDEPLOY AS {char.name}</small>
           </div>
         </div>
       )}
 
+      {/* ---------------- UPGRADE ---------------- */}
       {snap.status === "upgrade" && (
         <div className="overlay center-overlay">
           <div className="upgrade-wrap">
@@ -361,7 +535,7 @@ export default function App() {
                   type="button"
                   className="upgrade-card"
                   style={{ "--accent": u.color, animationDelay: `${i * 70}ms` } as React.CSSProperties}
-                  onClick={() => { engine()?.chooseUpgrade(i); focusCanvas(); }}
+                  onClick={() => { eng()?.chooseUpgrade(i); window.setTimeout(() => canvasRef.current?.focus(), 0); }}
                 >
                   <span className="upgrade-key">{i + 1}</span>
                   <div className="upgrade-icon">
@@ -382,42 +556,32 @@ export default function App() {
         </div>
       )}
 
+      {/* ---------------- TOUCH CONTROLS ---------------- */}
       {snap.status === "playing" && coarse && (
         <div className="touch-layer">
           <Stick
             label="MOVE"
             accent="#38f3ff"
-            onChange={(x, y) => engine()?.setTouchMove(x, y)}
-            onEnd={() => engine()?.setTouchMove(0, 0)}
+            onChange={(x, y) => eng()?.setTouchMove(x, y)}
+            onEnd={() => eng()?.setTouchMove(0, 0)}
           />
           <div className="touch-right">
             <div className="touch-actions">
-              <button
-                type="button"
-                className="tbtn swap"
-                aria-label="Switch weapon"
-                onPointerDown={(e) => { e.preventDefault(); engine()?.cycleWeapon(1); }}
-              >
+              <button type="button" className="tbtn swap" aria-label="Switch weapon"
+                onPointerDown={(e) => { e.preventDefault(); eng()?.cycleWeapon(1); }}>
                 SWAP
               </button>
               <button
                 type="button"
                 className={`tbtn ability ${snap.abilityPct >= 1 ? "ready" : ""}`}
                 aria-label={`Ability ${char.ability}`}
-                style={{
-                  "--pct": `${Math.round(snap.abilityPct * 360)}deg`,
-                  "--accent": char.palette.m,
-                } as React.CSSProperties}
-                onPointerDown={(e) => { e.preventDefault(); engine()?.triggerAbility(); }}
+                style={{ "--pct": `${Math.round(snap.abilityPct * 360)}deg`, "--accent": char.palette.m } as React.CSSProperties}
+                onPointerDown={(e) => { e.preventDefault(); eng()?.triggerAbility(); }}
               >
                 <span>{char.ability.split(" ").pop()}</span>
               </button>
-              <button
-                type="button"
-                className="tbtn pause"
-                aria-label="Pause game"
-                onPointerDown={(e) => { e.preventDefault(); engine()?.togglePause(); }}
-              >
+              <button type="button" className="tbtn pause" aria-label="Pause game"
+                onPointerDown={(e) => { e.preventDefault(); eng()?.togglePause(); }}>
                 II
               </button>
             </div>
@@ -425,13 +589,14 @@ export default function App() {
               label="AIM"
               hint="PUSH TO FIRE"
               accent="#ff4fd8"
-              onChange={(x, y) => engine()?.setTouchAim(x, y)}
-              onEnd={() => engine()?.setTouchAim(0, 0)}
+              onChange={(x, y) => eng()?.setTouchAim(x, y)}
+              onEnd={() => eng()?.setTouchAim(0, 0)}
             />
           </div>
         </div>
       )}
 
+      {/* ---------------- ROTATE HINT ---------------- */}
       {showRotate && (
         <div className="rotate-overlay" role="alert" aria-live="assertive">
           <div className="rotate-card">
