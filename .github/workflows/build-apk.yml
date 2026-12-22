@@ -1,0 +1,63 @@
+name: Build X Y War APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Ensure Capacitor packages are installed
+        run: |
+          if ! node -e "const p=require('./package.json'); const d={...p.dependencies,...p.devDependencies}; process.exit(d['@capacitor/core'] && d['@capacitor/cli'] && d['@capacitor/android'] ? 0 : 1)"; then
+            npm install @capacitor/core @capacitor/cli @capacitor/android
+          fi
+
+      - name: Ensure Capacitor config exists
+        run: |
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.js ]; then
+            printf '{\n  "appId": "com.xywar.game",\n  "appName": "X Y War",\n  "webDir": "dist"\n}\n' > capacitor.config.json
+          fi
+
+      - name: Build web game
+        run: npm run build
+
+      - name: Add Android platform (if missing) & sync
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Make gradlew executable
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: X-Y-War-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
