@@ -1,6 +1,6 @@
 # X Y War
 
-Retro pixel-art arena shooter built with React, Vite and Canvas: 6 stages plus Endless, 20 weapons and 8 heroes. All
+Retro pixel-art arena shooter built with React, Vite and Canvas: 6 stages plus Endless, 22 weapons and 10 heroes. All
 art, sound and music is generated in code, so the game needs no network connection.
 
 ```bash
