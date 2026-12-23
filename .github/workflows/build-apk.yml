@@ -50,15 +50,42 @@ jobs:
           npx cap sync android
 
       - name: Apply custom app icon
-        if: hashFiles('icon.png') != ''
         run: |
+          ICON_FILE=""
+          for f in ./icon.png ./icon.PNG ./icon.jpg ./icon.JPG ./icon.jpeg ./icon.JPEG ./icon.webp ./icon.WEBP; do
+            if [ -f "$f" ]; then
+              ICON_FILE="$f"
+              break
+            fi
+          done
+          if [ -z "$ICON_FILE" ]; then
+            ICON_FILE=$(find . -maxdepth 3 \
+              -not -path '*/node_modules/*' \
+              -not -path '*/android/*' \
+              -not -path '*/dist/*' \
+              -not -path '*/.git/*' \
+              -type f \(-iname 'icon*.png' -o -iname 'icon*.jpg' -o -iname 'icon*.jpeg' -o -iname 'icon*.webp'\) \
+              | sort | head -n 1)
+          fi
+          if [ -z "$ICON_FILE" ]; then
+            echo "ERROR: No icon image found! Here are all image files in your repo:"
+            find . -maxdepth 4 \
+              -not -path '*/node_modules/*' \
+              -not -path '*/android/*' \
+              -not -path '*/dist/*' \
+              -not -path '*/.git/*' \
+              -type f \(-iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp'\)
+            exit 1
+          fi
+          echo "Using icon file: $ICON_FILE"
           python3 -m venv /tmp/iconenv
           /tmp/iconenv/bin/pip install --quiet pillow
-          /tmp/iconenv/bin/python - <<'EOF'
+          ICON_PATH="$ICON_FILE" /tmp/iconenv/bin/python - <<'PYEOF'
           import os
           from PIL import Image, ImageDraw
 
-          src = Image.open("icon.png").convert("RGBA")
+          path = os.environ["ICON_PATH"]
+          src = Image.open(path).convert("RGBA")
           w, h = src.size
           side = min(w, h)
           left, top = (w - side) // 2, (h - side) // 2
@@ -80,6 +107,11 @@ jobs:
           for dpi, (legacy_sz, fg_sz) in densities.items():
               out_dir = os.path.join(res_dir, f"mipmap-{dpi}")
               os.makedirs(out_dir, exist_ok=True)
+
+              for old_name in ("ic_launcher.webp", "ic_launcher_round.webp", "ic_launcher_foreground.webp"):
+                  old_p = os.path.join(out_dir, old_name)
+                  if os.path.exists(old_p):
+                      os.remove(old_p)
 
               sq_bg = Image.new("RGBA", (legacy_sz, legacy_sz), (*bg_rgb, 255))
               sq_fg = src.resize((legacy_sz, legacy_sz), Image.Resampling.LANCZOS)
@@ -118,11 +150,14 @@ jobs:
               '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
               '</adaptive-icon>\n'
           )
-          with open(os.path.join(anydpi_dir, "ic_launcher.xml"), "w") as f:
-              f.write(adaptive_xml)
-          with open(os.path.join(anydpi_dir, "ic_launcher_round.xml"), "w") as f:
-              f.write(adaptive_xml)
-          EOF
+          for xml_name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+              with open(os.path.join(anydpi_dir, xml_name), "w") as f:
+                  f.write(adaptive_xml)
+
+          print(f"SUCCESS: Applied icon from {path} (size {w}x{h}, bg {bg_hex})")
+          PYEOF
+          ls -la android/app/src/main/res/mipmap-xxxhdpi/ android/app/src/main/res/mipmap-anydpi-v26/
+          grep -n "icon" android/app/src/main/AndroidManifest.xml || true
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
@@ -131,8 +166,4 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: X-Y-War-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+      -
