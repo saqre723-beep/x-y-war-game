@@ -48,7 +48,8 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
-          - name: Apply custom app icon
+
+      - name: Apply custom app icon
         if: hashFiles('icon.png') != ''
         run: |
           python3 -m venv /tmp/iconenv
