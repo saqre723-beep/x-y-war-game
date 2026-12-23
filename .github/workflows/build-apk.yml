@@ -64,7 +64,7 @@ jobs:
               -not -path '*/android/*' \
               -not -path '*/dist/*' \
               -not -path '*/.git/*' \
-              -type f \(-iname 'icon*.png' -o -iname 'icon*.jpg' -o -iname 'icon*.jpeg' -o -iname 'icon*.webp'\) \
+              -type f \( -iname 'icon*.png' -o -iname 'icon*.jpg' -o -iname 'icon*.jpeg' -o -iname 'icon*.webp' \) \
               | sort | head -n 1)
           fi
           if [ -z "$ICON_FILE" ]; then
@@ -74,7 +74,7 @@ jobs:
               -not -path '*/android/*' \
               -not -path '*/dist/*' \
               -not -path '*/.git/*' \
-              -type f \(-iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp'\)
+              -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \)
             exit 1
           fi
           echo "Using icon file: $ICON_FILE"
@@ -166,4 +166,8 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug
 
-      -
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: X-Y-War-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
