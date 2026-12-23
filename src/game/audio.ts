@@ -8,11 +8,18 @@ export type SfxName =
   | "phase" | "freeze" | "overheat" | "switch" | "select" | "laser" | "enemyShot"
   | "teleport" | "waveClear" | "gameOver" | "empty" | "fuse" | "shieldBreak"
   | "burst" | "revolver" | "grenade" | "needler" | "swarm" | "prism" | "vulcan" | "meteor"
-  | "shockwave" | "barrier" | "blink" | "victory";
+  | "shockwave" | "barrier" | "blink" | "victory"
+  | "rivalIn" | "rivalDown" | "rivalPistol" | "rivalGatling" | "rivalWhip" | "sanjiKick"
+  | "skywalk" | "diable" | "onigiri" | "phoenix" | "tatsumaki" | "room" | "shambles"
+  | "takt" | "gamma" | "elthor" | "enelBlink" | "vari" | "raigo" | "kurouzu" | "absorb" | "quake"
+  | "kiblast" | "kibarrage" | "beamCharge" | "galickCharge" | "beamImpact";
 
 const THROTTLE: Partial<Record<SfxName, number>> = {
   flame: 0.07, hit: 0.045, drone: 0.08, smg: 0.05, block: 0.06, kill: 0.04,
-  explosion: 0.05, enemyShot: 0.05, crit: 0.05, laser: 0.1, prism: 0.09, vulcan: 0.05, needler: 0.06,
+  explosion: 0.05, enemyShot: 0.05, crit: 0.05, laser: 0.1, prism: 0.09, vulcan: 0.05, needler: 0.06, kiblast: 0.055, kibarrage: 0.045,
+  rivalPistol: 0.09, rivalGatling: 0.07, rivalWhip: 0.1, sanjiKick: 0.09, skywalk: 0.1, diable: 0.12, onigiri: 0.1,
+  phoenix: 0.12, tatsumaki: 0.14, room: 0.2, shambles: 0.12, takt: 0.1, gamma: 0.11, elthor: 0.2, enelBlink: 0.14,
+  vari: 0.14, raigo: 0.2, kurouzu: 0.2, absorb: 0.16, quake: 0.3,
 };
 
 /** The end of a tap is what counts as a gesture on phones; pointerdown and touchstart do not. */
@@ -34,6 +41,7 @@ export class Sfx {
   private band: GainNode | null = null;
   private music = new Music();
   private ducked = false;
+  private beam: { kind: "kamehameha" | "galick"; osc: OscillatorNode; osc2: OscillatorNode; lfo: OscillatorNode; gain: GainNode } | null = null;
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
@@ -69,8 +77,77 @@ export class Sfx {
 
   setEnabled(value: boolean) {
     this.enabled = value;
+    if (!value) this.stopBeam();
     if (this.master) this.master.gain.value = value ? VOLUME : 0;
     if (value) this.unlock();
+  }
+
+  beamCharge(kind: "kamehameha" | "galick") {
+    if (!this.enabled || !this.mix.sfx || document.hidden) return;
+    if (kind === "kamehameha") {
+      this.tone(180, 0.4, "sawtooth", 0.07, 1500);
+      this.tone(90, 0.4, "sine", 0.06, 720);
+      this.hiss(0.4, 0.05, 1200, 6000);
+    } else {
+      this.tone(120, 0.45, "sawtooth", 0.08, 1100);
+      this.tone(60, 0.45, "square", 0.05, 520);
+      this.hiss(0.45, 0.06, 600, 4500);
+    }
+  }
+
+  /** A sustained roar for the length of a beam. Stops itself when the engine ends the cast. */
+  startBeam(kind: "kamehameha" | "galick") {
+    if (!this.enabled || !this.mix.sfx || document.hidden || this.ctx?.state !== "running" || !this.effects) return;
+    if (this.beam?.kind === kind) return;
+    this.stopBeam();
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    osc.type = "sawtooth";
+    osc.frequency.value = kind === "galick" ? 52 : 72;
+    osc2.type = "sine";
+    osc2.frequency.value = kind === "galick" ? 104 : 144;
+    lfo.type = "square";
+    lfo.frequency.value = 22;
+    lfoGain.gain.value = 9;
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc.frequency);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.075, t + 0.08);
+    osc.connect(gain);
+    osc2.connect(gain);
+    gain.connect(this.effects);
+    osc.start(t);
+    osc2.start(t);
+    lfo.start(t);
+    this.beam = { kind, osc, osc2, lfo, gain };
+  }
+
+  stopBeam() {
+    const beam = this.beam;
+    if (!beam || !this.ctx) return;
+    this.beam = null;
+    try {
+      const t = this.ctx.currentTime;
+      beam.gain.gain.cancelScheduledValues(t);
+      beam.gain.gain.setValueAtTime(Math.max(0.0001, beam.gain.gain.value), t);
+      beam.gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+      beam.osc.stop(t + 0.12);
+      beam.osc2.stop(t + 0.12);
+      beam.lfo.stop(t + 0.12);
+    } catch {
+      /* Already stopped. */
+    }
+  }
+
+  beamImpact(kind: "kamehameha" | "galick") {
+    if (!this.enabled || !this.mix.sfx || document.hidden) return;
+    this.play("beamImpact");
+    if (kind === "galick") this.play("bigExplosion");
   }
 
   setMix(mix: Mix) {
@@ -95,6 +172,7 @@ export class Sfx {
   }
 
   close() {
+    this.stopBeam();
     for (const type of GESTURES) window.removeEventListener(type, this.unlock, { capture: true });
     document.removeEventListener("visibilitychange", this.onVisibility);
     if (this.ctx) void this.ctx.close().catch(() => undefined);
@@ -214,6 +292,11 @@ export class Sfx {
         case "barrier": this.tone(330, 0.3, "triangle", 0.07, 660); this.tone(495, 0.35, "triangle", 0.05, 990, 0.06); break;
         case "blink": this.tone(300, 0.1, "square", 0.035, 2200); this.hiss(0.12, 0.13, 7000, 1500, 0.05); break;
         case "victory": this.arp([523, 659, 784, 1046, 784, 1046, 1318, 1568], 0.1, "square", 0.05, 0.2); this.arp([262, 392, 523], 0.26, "triangle", 0.07, 0.5); break;
+        case "kiblast": this.tone(1400, 0.07, "square", 0.045, 300); this.hiss(0.06, 0.05, 5000, 1600); break;
+        case "kibarrage": this.tone(1050, 0.045, "square", 0.04, 420); this.hiss(0.04, 0.04, 5200, 1700); break;
+        case "beamCharge": this.tone(180, 0.4, "sawtooth", 0.07, 1500); break;
+        case "galickCharge": this.tone(120, 0.45, "sawtooth", 0.08, 1100); break;
+        case "beamImpact": this.hiss(0.7, 0.34, 1800, 60); this.tone(110, 0.6, "sine", 0.14, 34); this.tone(700, 0.25, "sawtooth", 0.06, 80); break;
         case "explosion": this.hiss(0.45, 0.35, 1300, 80); this.tone(110, 0.35, "sine", 0.12, 40); break;
         case "bigExplosion": this.hiss(0.9, 0.45, 1600, 50); this.tone(80, 0.8, "sine", 0.18, 28); break;
         case "hit": this.tone(320, 0.03, "square", 0.018, 200); break;
@@ -250,6 +333,28 @@ export class Sfx {
         case "gameOver": this.arp([392, 330, 262, 196], 0.18, "sawtooth", 0.05, 0.3); break;
         case "empty": this.tone(150, 0.05, "square", 0.03); break;
         case "fuse": this.tone(1000, 0.04, "square", 0.03); break;
+        case "rivalIn": this.arp([330, 392, 494, 659], 0.09, "square", 0.05, 0.16); this.hiss(0.4, 0.08, 800, 2600); break;
+        case "rivalDown": this.arp([659, 523, 440, 330], 0.11, "square", 0.05, 0.2); this.tone(180, 0.4, "sawtooth", 0.05, 60); break;
+        case "rivalPistol": this.tone(320, 0.1, "square", 0.05, 80); this.hiss(0.12, 0.12, 1600, 400); break;
+        case "rivalGatling": for (let i = 0; i < 4; i++) this.tone(280 + i * 40, 0.05, "square", 0.035, 120, i * 0.05); break;
+        case "rivalWhip": this.hiss(0.22, 0.16, 2200, 300); this.tone(180, 0.16, "triangle", 0.05, 60); break;
+        case "sanjiKick": this.tone(220, 0.09, "square", 0.05, 70); this.hiss(0.1, 0.13, 2400, 600); break;
+        case "skywalk": this.tone(880, 0.14, "triangle", 0.04, 1300); this.hiss(0.14, 0.05, 3000, 1400); break;
+        case "diable": this.hiss(0.4, 0.16, 700, 2400); this.tone(120, 0.35, "sawtooth", 0.06, 300); break;
+        case "onigiri": for (let i = 0; i < 3; i++) this.hiss(0.09, 0.16, 6000, 1200, i * 0.07); break;
+        case "phoenix": this.hiss(0.3, 0.12, 1800, 500); this.tone(420, 0.22, "triangle", 0.04, 900); break;
+        case "tatsumaki": for (let i = 0; i < 6; i++) this.tone(300 + (i % 2) * 220, 0.12, "triangle", 0.03, 700, i * 0.09); break;
+        case "room": this.tone(1180, 0.3, "sine", 0.05, 1180); this.tone(1770, 0.34, "sine", 0.03, 1770, 0.04); break;
+        case "shambles": this.tone(1500, 0.07, "square", 0.04); this.tone(2100, 0.08, "square", 0.035, undefined, 0.05); break;
+        case "takt": this.tone(140, 0.16, "triangle", 0.06, 70); this.hiss(0.14, 0.1, 900, 260); break;
+        case "gamma": this.tone(1500, 0.14, "sawtooth", 0.05, 420); this.hiss(0.12, 0.08, 4200, 1200); break;
+        case "elthor": this.hiss(0.7, 0.4, 2600, 90); this.tone(90, 0.6, "sine", 0.16, 32); this.tone(1600, 0.2, "square", 0.05, 200); break;
+        case "enelBlink": this.hiss(0.16, 0.14, 5200, 1400); this.tone(1900, 0.1, "square", 0.035, 700); break;
+        case "vari": for (let i = 0; i < 3; i++) this.hiss(0.1, 0.1, 4800, 1600, i * 0.06); break;
+        case "raigo": this.tone(70, 0.7, "sine", 0.1, 46); this.hiss(0.7, 0.1, 500, 1800); break;
+        case "kurouzu": this.tone(220, 0.55, "sine", 0.09, 48); this.hiss(0.55, 0.08, 700, 180); break;
+        case "absorb": this.tone(260, 0.24, "triangle", 0.06, 120); this.hiss(0.22, 0.07, 800, 300); break;
+        case "quake": this.hiss(1, 0.46, 1400, 40); this.tone(70, 0.9, "sine", 0.2, 26); this.tone(140, 0.5, "sawtooth", 0.07, 40); break;
       }
     } catch {
       // Audio is cosmetic.

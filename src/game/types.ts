@@ -1,5 +1,5 @@
 export type Rarity = "common" | "rare" | "epic" | "legendary";
-export type CharacterId = "vector" | "blaze" | "volt" | "phantom" | "nova" | "glace" | "aegis" | "razor";
+export type CharacterId = "vector" | "blaze" | "volt" | "phantom" | "nova" | "glace" | "aegis" | "razor" | "goku" | "vegeta";
 export type WeaponId =
   | "pistol"
   | "smg"
@@ -20,7 +20,9 @@ export type WeaponId =
   | "swarm"
   | "prism"
   | "vulcan"
-  | "meteor";
+  | "meteor"
+  | "kiblast"
+  | "barrage";
 export type StageId = "docks" | "foundry" | "vault" | "sprawl" | "temple" | "core" | "endless";
 export type GameStatus = "menu" | "playing" | "paused" | "upgrade" | "gameover" | "victory";
 export type DamageKind =
@@ -45,7 +47,8 @@ export type EnemyKind =
   | "bomber"
   | "mage"
   | "support"
-  | "boss";
+  | "boss"
+  | "rival";
 export type UpgradeId =
   | "firerate"
   | "vamp"
@@ -97,6 +100,8 @@ export interface CharacterDef {
   crit: number;
   cooldown: number;
   palette: Record<string, string>;
+  /** Signature weapon carried into every run with this hero. */
+  signature?: WeaponId;
 }
 
 export interface StageTheme {
@@ -173,5 +178,7 @@ export interface GameSnapshot {
   weaponLow: boolean;
   /** Weapons carried right now, in slot order. */
   carried: { id: WeaponId; tier: number; empty: boolean }[];
+  /** The stage rival while it is on the field. */
+  rival: { name: string; left: number; phase: number; color: string } | null;
   fps: number;
 }

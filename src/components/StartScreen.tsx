@@ -1,6 +1,6 @@
 import { CHARACTERS, WEAPON_BY_ID } from "../game/data";
 import { STAGE_BY_ID } from "../game/stages";
-import type { Save } from "../lib/save";
+import { isWeaponOpen, type Save } from "../lib/save";
 import { PixelText } from "./Pixel";
 import { Button, Icon, IconButton } from "./ui";
 
@@ -25,6 +25,11 @@ interface Props {
 
 export function StartScreen({ save, onPlay, onOpen, onMute, onFullscreen }: Props) {
   const stage = STAGE_BY_ID[save.stage];
+  const hero = CHARACTERS[save.hero];
+  const starter =
+    save.weapon !== "pistol" && save.weapon !== hero.signature && isWeaponOpen(save, save.weapon)
+      ? save.weapon
+      : hero.signature ?? (isWeaponOpen(save, save.weapon) ? save.weapon : "pistol");
   const best = Math.max(0, ...Object.values(save.best));
   return (
     <section className="screen start" aria-label="X Y War">
@@ -46,8 +51,8 @@ export function StartScreen({ save, onPlay, onOpen, onMute, onFullscreen }: Prop
         </h1>
         <p className="loadout">
           <span>{stage.num ? `STAGE ${stage.num}` : "ENDLESS"}</span>
-          <span>{CHARACTERS[save.hero].name}</span>
-          <span>{WEAPON_BY_ID[save.weapon].name.toUpperCase()}</span>
+          <span>{hero.name}</span>
+          <span>{WEAPON_BY_ID[starter].name.toUpperCase()}</span>
         </p>
       </div>
       <footer className="screen-foot">

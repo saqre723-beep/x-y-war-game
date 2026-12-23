@@ -91,6 +91,14 @@ export function Hud({ snap, touchUi, showFps, onCycle, onWeapon, onMute, onPause
           )}
         </div>
       </div>
+      {snap.rival && (
+        <div className="hud-rival" style={vars({ "--accent": snap.rival.color })}>
+          <PixelLabel text={snap.rival.phase >= 2 ? `${snap.rival.name} P2` : snap.rival.name} color="#ffffff" />
+          <span className="rival-track">
+            <i style={{ width: `${snap.rival.left * 100}%` }} />
+          </span>
+        </div>
+      )}
       {showFps && <span className="hud-fps">{snap.fps} FPS</span>}
 
       {!touchUi && (

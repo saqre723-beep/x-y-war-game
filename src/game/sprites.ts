@@ -253,6 +253,29 @@ const WEAPON_MAPS: Record<WeaponId, string[]> = {
     "..............kaAak.",
     "...............kkk..",
   ],
+  kiblast: [
+  "......kkkk........",
+  "....kkAAAAkk......",
+  "...kAAwwwAAkk.....",
+  ".kkAAwwwAAkkk.....",
+  ".kAAwwwAAkkk.....",
+  "kllAAwwwAAkkk....",
+  "kgggkkkkkkkkk.....",
+  "kgokkkgokkk.......",
+  "koo..kgok........",
+  "kkk...kk..........",
+  ],
+  barrage: [
+  "......kkkkk.......",
+  "...kkkAAAkkkkk....",
+  "..kAAkkAkkAAkk....",
+  ".klllllllllllllAk.",
+  "kgggAgggAggggk....",
+  "kgggggggggggkk....",
+  "kgokkkgokkkk......",
+  "koo..kgok........",
+  "kkk...kk..........",
+  ],
 };
 
 function weaponMap(id: WeaponId, tier: number) {
@@ -395,6 +418,32 @@ const CHAR_MAPS: Record<CharacterId, string[]> = {
     "k.kddddk.k",
     "..kdkkdk..",
   ],
+  goku: [
+  "..kvkvkvk.",
+  ".kvkvkvkvk",
+  ".kvkkkkkkv",
+  ".kvvkaakvv",
+  "..kaaaaak.",
+  "...kaak...",
+  ".kddmmddk.",
+  "kdyddmddmdk",
+  "kmmddmddmmk",
+  ".kddmmddk.",
+  "..kmmmmk..",
+  ],
+  vegeta: [
+  "....kkkk..",
+  "...kkkkkk.",
+  "..kvvvvvv.",
+  ".kvvvvvvvv",
+  ".kvkaakavk",
+  "..kaaaaak.",
+  ".kwwwwwwk.",
+  "kwwwyywwwk",
+  "kmdwwdwwmk",
+  "kmmdddmmmk",
+  "..kdddddk.",
+  ],
 };
 
 export function characterSprite(id: CharacterId, flash = false) {
@@ -404,6 +453,13 @@ export function characterSprite(id: CharacterId, flash = false) {
 }
 
 const ENEMY_MAPS: Record<EnemyKind, string[]> = {
+  rival: [
+    "..kkkkkk..",
+    ".kmmmmmmk.",
+    ".kmeemmmk.",
+    ".kmmmmmmk.",
+    "..kkkkkk..",
+  ],
   grunt: [
     "..kkkkkk..",
     ".kooooook.",
@@ -542,6 +598,7 @@ const ENEMY_PALETTES: Record<EnemyKind, Palette> = {
   mage: { m: "#7a3cff", d: "#3b1a80", e: "#ff4fd8", s: "#1a0d33", a: "#4ff0ff" },
   support: { m: "#e8f0f8", d: "#7d8aa0", a: "#4dff88" },
   boss: { m: "#5a5f73", d: "#2a2d3a", e: "#ff3355", a: "#ff7a2f", w: "#ffe9a8" },
+  rival: { m: "#c2463c", d: "#6e2320", e: "#ffe14a" },
 };
 
 /** `tint` recolors the glowing core, which gives every stage its own boss. */
@@ -549,6 +606,123 @@ export function enemySprite(kind: EnemyKind, elite: boolean, flash: boolean, tin
   const map = ENEMY_MAPS[kind];
   const palette = flash ? whiteOf(map) : { k: "#0b0c12", ...ENEMY_PALETTES[kind], ...(tint && { a: tint }) };
   return makeSprite(`e-${kind}-${elite ? 1 : 0}-${flash ? 1 : 0}${tint}`, map, palette, elite ? "#ffcc33" : undefined);
+}
+
+const RIVAL_MAPS: Record<string, string[]> = {
+  luffy: [
+    "..kyyyyyyk..",
+    ".kyyyyyyyyk.",
+    "krrrrrrrrrrk",
+    ".kssssssssk.",
+    ".ksekssseks.",
+    "..kssssssk..",
+    ".kmmmmmmmmk.",
+    "kmmmwkkwmmmk",
+    ".kddddddddk.",
+    ".kddk..kddk.",
+    ".kssk..kssk.",
+    "..kk....kk..",
+  ],
+  sanji: [
+    "...kyyyyk...",
+    "..kyyyyyyk..",
+    ".kyyyyyyyyk.",
+    ".kyyyyssssk.",
+    ".ksessssssk.",
+    "..kssssssk..",
+    ".kmmmmmmmmk.",
+    ".kmwrrwwmmk.",
+    ".kmmmmmmmmk.",
+    ".kmmk..kmmk.",
+    ".kssk..kssk.",
+    "..kk....kk..",
+  ],
+  zoro: [
+    "..kvvvvvvk..",
+    ".kvvvvvvvvk.",
+    ".kvssssssvk.",
+    ".ksesseessk.",
+    "..kswwwwsk..",
+    ".kddddddddk.",
+    "kddddyyddddk",
+    "kadkddddkdak",
+    ".kddddddddk.",
+    ".kddk..kddk.",
+    ".kssk..kssk.",
+    "..kk....kk..",
+  ],
+  law: [
+    "..kwwwwwwk..",
+    ".kwdwwwwdwk.",
+    ".kwwwwwwwwk.",
+    ".kssssssssk.",
+    ".ksesseessk.",
+    "..kssssssk..",
+    ".kmmmmmmmmk.",
+    "kmmwmwmwmmmk",
+    ".kddddddddk.",
+    ".kddk..kddk.",
+    ".kssk..kssk.",
+    "..kk....kk..",
+  ],
+  enel: [
+    "..kyyyyyyk..",
+    ".kyyyyyyyyk.",
+    ".kyssssssyk.",
+    ".ksccssccsk.",
+    "..kssssssk..",
+    ".kssssssssk.",
+    "kyksssssskyk",
+    ".kssssssssk.",
+    ".kwwwwwwwwk.",
+    ".kwwk..kwwk.",
+    ".kwwk..kwwk.",
+    "..kk....kk..",
+  ],
+  teach: [
+    "....kkkkkk....",
+    "...kddddddk...",
+    "...kddddddk...",
+    "...kssssssk...",
+    "...ksessesk...",
+    "....kkkkkk....",
+    ".kkddddddddkk.",
+    "kkddddddddddkk",
+    "kddkrrrrrrkddk",
+    "kddddddddddddk",
+    ".kddddddddddk.",
+    ".kddk....kddk.",
+    ".kddk....kddk.",
+    "..kkk....kkk..",
+  ],
+};
+
+const RIVAL_PALETTES: Record<string, Palette> = {
+  luffy: { s: "#f0b48a", e: "#12203a", y: "#ffd34d", r: "#e03a2f", m: "#e03a2f", d: "#2b6ad6", w: "#f4f7ff" },
+  sanji: { y: "#f2d24d", s: "#f0b48a", e: "#3a2a1a", m: "#1a1f2e", w: "#f4f7ff", r: "#e03a2f", d: "#1a1f2e", f: "#ff7a2f" },
+  zoro: { v: "#3fae5a", s: "#f0b48a", e: "#20303a", d: "#25452f", y: "#c9a227", a: "#dfe6f0", w: "#f4f7ff" },
+  law: { w: "#f4f7ff", d: "#2a3550", s: "#f0b48a", e: "#2a3a4a", m: "#1d2438" },
+  enel: { y: "#ffd34d", s: "#f0c08a", c: "#7dfcff", w: "#f4f7ff", m: "#f0c08a" },
+  teach: { d: "#2a2333", s: "#c98a5a", e: "#f2d24d", r: "#c22a2a" },
+};
+
+/** Phase 2 recolors: Luffy's steam-pink skin, Zoro's darkened coat, and so on. */
+const RIVAL_PHASE2: Record<string, Palette> = {
+  luffy: { s: "#ff8a80", m: "#ff5a4a" },
+  sanji: { f: "#ff4a1f" },
+  zoro: { d: "#123322", v: "#2f8f4a" },
+  law: { m: "#243052" },
+  enel: { c: "#ffffff" },
+  teach: { d: "#3a2a4a", r: "#e03a3a" },
+};
+
+/** A stage rival. Phase 2 tints the sprite and adds a gold halo; hits flash it white. */
+export function rivalSprite(id: string, phase: number, flash: boolean) {
+  const map = RIVAL_MAPS[id] ?? RIVAL_MAPS.luffy;
+  const palette = flash
+    ? whiteOf(map)
+    : { k: "#0b0c12", ...RIVAL_PALETTES[id], ...(phase >= 2 ? RIVAL_PHASE2[id] : {}) };
+  return makeSprite(`r-${id}-${phase}-${flash ? 1 : 0}`, map, palette, phase >= 2 ? "#ffcc33" : undefined);
 }
 
 const ICON_MAPS: Record<string, string[]> = {
@@ -614,6 +788,28 @@ const ICON_MAPS: Record<string, string[]> = {
     "akkkkkkkka",
     "aaaaaaaaaa",
     ".aaawwaaa.",
+  ],
+  goku: [
+  "...aaa...",
+  "..aaaaa..",
+  ".a.a.a.a.",
+  "aa.a.a.aa",
+  "aaaaaaaaa",
+  "aaaaaaaaa",
+  "aa.aaa.aa",
+  ".aa.aaa..",
+  "..aa.a...",
+  ],
+  vegeta: [
+  "....aaa..",
+  "...aaaaa.",
+  "..aa.aa..",
+  ".a.a.a.a.",
+  "aa.a.a.aa",
+  "aaaaaaaaa",
+  ".aa.a.aa.",
+  "..aa.a...",
+  "...aa....",
   ],
 };
 

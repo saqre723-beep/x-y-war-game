@@ -301,6 +301,12 @@ button:focus-visible, canvas:focus-visible, input:focus-visible { outline: 2px s
 .hud-weapon i { position: absolute; bottom: 0; left: 0; height: 4px; background: var(--accent); }
 .hud-weapon.is-low i { background: #ff3355; }
 .hud .icon-btn { pointer-events: auto; }
+.hud-rival {
+  position: absolute; top: calc(var(--sat) + var(--hud) + 3px); left: 50%; display: flex; align-items: center; gap: 6px;
+  max-width: min(320px, 62vw); transform: translateX(-50%); pointer-events: none;
+}
+.hud-rival .rival-track { position: relative; flex: 1; height: 6px; overflow: hidden; border: 1px solid var(--accent); background: #170a14; }
+.hud-rival .rival-track i { display: block; height: 100%; background: var(--accent); transition: width 120ms linear; }
 .hud-fps { position: absolute; top: calc(var(--sat) + var(--hud) + 4px); left: calc(var(--sal) + 8px); font-size: 10px; font-weight: 700; color: #4dff88; text-shadow: 0 1px 2px #000; }
 .dock { position: absolute; bottom: 7px; left: 50%; display: flex; gap: 4px; max-width: calc(100% - 16px); transform: translateX(-50%); }
 .dock-slot { position: relative; display: grid; place-items: center; flex: 0 1 50px; min-width: 40px; height: 44px; padding: 6px 2px 0; pointer-events: auto; border: 1px solid #2a3356; border-bottom: 2px solid var(--accent); border-radius: 4px; background: rgba(10, 13, 26, 0.9); }

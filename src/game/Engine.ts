@@ -8,10 +8,12 @@ import {
   crateSprite,
   enemySprite,
   pickupSprite,
+  rivalSprite,
   weaponMeta,
   weaponSprite,
 } from "./sprites";
 import { STAGE_BY_ID } from "./stages";
+import { RIVAL_BY_STAGE, type RivalDef } from "./content/rivals";
 import type {
   CharacterId,
   DamageKind,
@@ -48,6 +50,8 @@ const BLAST_COLORS = {
   fire: ["#ffd34d", "#ff7a2f", "#ff3b2f", "#fff1a8"],
   void: ["#a35cff", "#f0d9ff", "#4a1d9e", "#ffffff"],
   nova: ["#ff6ad5", "#ffe14a", "#8a1f66", "#ffffff"],
+  kamehameha: ["#00e5ff", "#7dfcff", "#ffffff", "#00b8d9"],
+  galick: ["#c026ff", "#ff2a9d", "#ff7ad9", "#ffffff"],
 };
 const EXPLOSIVE = new Set<ShotKind>(["rocket", "orb", "grenade", "missile"]);
 /** Transposes the soundtrack, indexed by stage number (0 is Endless). */
@@ -56,6 +60,11 @@ const STAGE_KEYS = [0, 0, -2, 3, -4, 1, -5];
 const SCREEN_GUARD_MS = 400;
 /** Seconds between calling a meteor and its impact. */
 const METEOR_FALL = 0.55;
+export type BeamKind = "kamehameha" | "galick";
+const BEAMS: Record<BeamKind, { charge: number; duration: number; radius: number; dps: number; color: string; glow: string; impactRadius: number; impactDamage: number }> = {
+  kamehameha: { charge: 0.4, duration: 1.4, radius: 5.5, dps: 48, color: "#00e5ff", glow: "#7dfcff", impactRadius: 28, impactDamage: 8 },
+  galick: { charge: 0.45, duration: 1.3, radius: 7, dps: 56, color: "#c026ff", glow: "#ff2a9d", impactRadius: 38, impactDamage: 13 },
+};
 const TAU = Math.PI * 2;
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
@@ -80,6 +89,10 @@ interface Player {
   overdrive: number; phase: number; nextCrit: boolean;
   shieldDelay: number; kick: number; moving: boolean; walk: number;
   faceX: number; faceY: number; ghostT: number; barrier: number;
+  /** Brief movement slowdown from Law's Gamma slash. */
+  slow: number;
+  /** Goku's Fighting Spirit stacks and Vegeta's power-surge timer. */
+  spirit: number; surge: number;
 }
 
 interface Stats {
@@ -101,9 +114,26 @@ interface Enemy {
   spiralN: number; spiralT: number; spiralA: number; pattern: number;
   shieldHp: number; contactCd: number; tpCd: number; dashT: number;
   links: Enemy[]; dead: boolean;
+  /** Set when this enemy is a stage rival. */
+  rival: RivalDef | null;
+  rivalCd: number;
+  /** Floor spot a rival has marked (El Thor, Raigo, Kurouzu). */
+  zone: { x: number; y: number } | null;
 }
 
-type ShotKind = "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket" | "orb" | "reflect" | "drone" | "slug" | "grenade" | "needle" | "missile";
+type ShotKind = "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket" | "orb" | "reflect" | "drone" | "slug" | "grenade" | "needle" | "missile" | "kiblast" | "barrage";
+
+interface ActiveBeam {
+  kind: BeamKind;
+  phase: "charge" | "fire";
+  t: number;
+  chargeTime: number;
+  duration: number;
+  radius: number;
+  dps: number;
+  tick: number;
+  hitPowerful: boolean;
+}
 
 interface Shot {
   kind: ShotKind; x: number; y: number; vx: number; vy: number; r: number;
@@ -112,7 +142,18 @@ interface Shot {
   spin: number; dead: boolean;
 }
 
-interface EShot { x: number; y: number; vx: number; vy: number; r: number; life: number; dmg: number; color: string; dead: boolean }
+/** Rival VFX. All of it is cleared with the stage. */
+interface Limb { x1: number; y1: number; x2: number; y2: number; r: number; life: number; max: number; color: string }
+interface Dome { x: number; y: number; r: number; life: number; max: number }
+interface Vortex { x: number; y: number; r: number; life: number; max: number; dmg: number }
+interface StormOrb { x: number; y: number; vx: number; vy: number; life: number; max: number; tick: number; dmg: number }
+interface Crack { x: number; y: number; life: number; max: number; segs: [number, number][][] }
+interface Streak { x: number; y: number; a: number; life: number; max: number; color: string }
+interface Shock { x: number; y: number; r: number; max: number; life: number; dur: number; dmg: number; hit: boolean }
+interface Warning { kind: string; x: number; y: number; a: number; r: number; life: number; max: number; color: string }
+interface RivalBubble { e: Enemy; dy: number; text: string; color: string; life: number; max: number }
+
+interface EShot { x: number; y: number; vx: number; vy: number; r: number; life: number; dmg: number; color: string; dead: boolean; /** Times left to split into two arcs. */ fork?: number }
 interface Particle { x: number; y: number; vx: number; vy: number; life: number; max: number; size: number; color: string; drag: number; casing?: boolean }
 interface FloatText { x: number; y: number; text: string; color: string; life: number; max: number; size: number }
 interface Decal { x: number; y: number; r: number; life: number; max: number }
@@ -150,6 +191,7 @@ const ENEMY_BASE: Record<EnemyKind, { hp: number; speed: number; r: number; dmg:
   mage: { hp: 6, speed: 24, r: 5, dmg: 11, points: 260 },
   support: { hp: 6, speed: 26, r: 5, dmg: 8, points: 280 },
   boss: { hp: 260, speed: 16, r: 12, dmg: 30, points: 4000 },
+  rival: { hp: 90, speed: 34, r: 7, dmg: 16, points: 900 },
 };
 
 const baseStats = (): Stats => ({ rate: 1, dmg: 1, pierce: 0, twin: 0, vamp: 0, cd: 1, speed: 1, crit: 0, ammo: 1, magnet: 1 });
@@ -185,6 +227,8 @@ export class Engine {
   private levels = baseLevels();
   private inv: Record<WeaponId, InvSlot>;
   private current: WeaponId = "pistol";
+  private beam: ActiveBeam | null = null;
+  private kiSide = 1;
 
   private enemies: Enemy[] = [];
   private queue: Enemy[] = [];
@@ -228,6 +272,18 @@ export class Engine {
   private nextId = 1;
   private emitTimer = 0;
   private bossName = "OMEGA WARDEN";
+  private rivalsOn = true;
+  private rivalPending = -1;
+  private limbs: Limb[] = [];
+  private domes: Dome[] = [];
+  private vortexes: Vortex[] = [];
+  private orbs: StormOrb[] = [];
+  private pillars: { x: number; y: number; life: number; max: number }[] = [];
+  private cracks: Crack[] = [];
+  private streaks: Streak[] = [];
+  private shocks: Shock[] = [];
+  private warnings: Warning[] = [];
+  private bubbles: RivalBubble[] = [];
 
   private keys = new Set<string>();
   private mouse = { x: W / 2, y: H / 2, down: false, active: false, moveAt: -99 };
@@ -263,10 +319,12 @@ export class Engine {
     this.sfx = new Sfx(!save.muted);
     this.sfx.setMix(save.settings);
     this.lowFx = save.settings.lowFx;
+    this.rivalsOn = save.settings.rivals;
     this.character = save.hero;
     this.stage = STAGE_BY_ID[save.stage];
     this.player = this.makePlayer();
     this.inv = this.makeInventory();
+    this.applyHeroTraits();
     this.motes = Array.from({ length: 48 }, () => ({ x: rand(0, 1000), y: rand(0, 1000), s: rand(0.1, 0.25), v: rand(2, 6) }));
     this.dress();
     this.fit();
@@ -298,9 +356,14 @@ export class Engine {
     const finished = this.status === "gameover" || this.status === "victory";
     if (finished && performance.now() - this.screenAt < SCREEN_GUARD_MS) return;
     this.sfx.unlock();
-    this.showStage(id);
+    if (this.stage.id !== id) {
+      // A run owns the arena, so start() applies the stage itself rather than asking the preview.
+      this.stage = STAGE_BY_ID[id];
+      this.dress();
+    }
     updateSave({ stage: id });
     this.stats = baseStats();
+    this.applyHeroTraits();
     this.levels = baseLevels();
     this.player = this.makePlayer();
     this.inv = this.makeInventory();
@@ -335,6 +398,10 @@ export class Engine {
     this.fireCd = 0;
     this.railCharge = -1;
     this.spin = 0;
+    this.beam = null;
+    this.sfx.stopBeam();
+    this.rivalPending = -1;
+    this.clearRivalFx();
     this.clearInputs();
     this.setupWave();
     for (let i = 0; i < this.stage.supply; i++) {
@@ -357,7 +424,8 @@ export class Engine {
 
   /** Dresses the arena for a stage. Also used by the stage menu as a live preview. */
   showStage = (id: StageId) => {
-    if (this.stage.id === id) return;
+    // A run owns the arena: a menu render that lands mid-start must not move it.
+    if (this.status !== "menu" || this.stage.id === id) return;
     this.stage = STAGE_BY_ID[id];
     this.dress();
   };
@@ -365,6 +433,10 @@ export class Engine {
   /** Applies the settings screen. Safe to call at any time, also mid-run. */
   configure = (settings: Settings) => {
     this.sfx.setMix(settings);
+    if (settings.rivals !== this.rivalsOn) {
+      this.rivalsOn = settings.rivals;
+      if (!this.rivalsOn) this.clearRivalFx();
+    }
     if (settings.lowFx === this.lowFx) return;
     this.lowFx = settings.lowFx;
     this.stale = true;
@@ -416,6 +488,9 @@ export class Engine {
     this.ghosts = [];
     this.drone = null;
     this.banner = null;
+    this.beam = null;
+    this.sfx.stopBeam();
+    this.clearRivalFx();
     this.player = this.makePlayer();
     this.clearInputs();
     this.emit();
@@ -512,20 +587,32 @@ export class Engine {
       invuln: 0, abilityCd: 0, abilityMax: c.cooldown,
       dashT: 0, dashX: 0, dashY: -1, overdrive: 0, phase: 0, nextCrit: false,
       shieldDelay: 0, kick: 0, moving: false, walk: 0, faceX: 0, faceY: -1, ghostT: 0, barrier: 0,
+      spirit: 0, surge: 0, slow: 0,
     };
   }
 
-  /** Weapon chosen in the arsenal, as long as it is still available. */
+  /** Hero-wide changes that sit outside the upgrade table. */
+  private applyHeroTraits() {
+    this.stats.rate = 1;
+    if (this.character === "goku") this.stats.rate = 1.1;
+  }
+
+
+  /** Weapon chosen in the arsenal, or the hero's signature weapon. */
   private starter() {
     const save = getSave();
+    const signature = CHARACTERS[this.character].signature;
+    if (save.weapon !== "pistol" && save.weapon !== signature && isWeaponOpen(save, save.weapon)) return save.weapon;
+    if (signature) return signature;
     return isWeaponOpen(save, save.weapon) ? save.weapon : "pistol";
   }
 
   private makeInventory() {
     const inv = {} as Record<WeaponId, InvSlot>;
     const starter = this.starter();
+    const signature = CHARACTERS[this.character].signature;
     for (const w of WEAPONS) {
-      const owned = w.id === "pistol" || w.id === starter;
+      const owned = w.id === "pistol" || w.id === starter || w.id === signature;
       inv[w.id] = { owned, ammo: owned ? w.ammo : 0, tier: 1, heat: 0, overheated: false };
     }
     return inv;
@@ -571,6 +658,10 @@ export class Engine {
       const title = opening ? this.stage.name : `WAVE ${this.wave}`;
       this.setBanner(title, opening ? `STAGE ${this.stage.num} // ${this.stage.waves} WAVES` : tips[(this.wave - 1) % tips.length], this.stage.theme.glow[0], 2);
     }
+    // The stage rival opens the fight ~1.5s into wave 1 and returns powered up for the boss wave.
+    const rival = this.rivalsOn ? RIVAL_BY_STAGE[this.stage.id] : undefined;
+    if (rival && this.stage.num > 0) this.rivalPending = this.wave === 1 ? 1.5 : this.bossWave ? 2.6 : -1;
+    else this.rivalPending = -1;
     const crateCount = 1 + (this.wave % 2 === 0 ? 1 : 0) + (this.level > 6 ? 1 : 0);
     for (let i = 0; i < crateCount; i++) this.spawnCrate();
   }
@@ -589,6 +680,51 @@ export class Engine {
       this.crates.push({ id: this.nextId++, x, y, r: 7, hp: 4 + this.level * 0.4, flash: 0, dead: false });
       return;
     }
+  }
+
+  /** Brings the stage rival onto the field. `phase2` is the powered-up Wave 5 rematch. */
+  private spawnRival(rival: RivalDef, phase2: boolean) {
+    const hpMul = 1 + (this.level - 1) * 0.14;
+    const e = this.makeEnemy("rival", clamp(W / 2 + 130, A.x + 40, AR - 40), A.y + 46, false);
+    e.rival = rival;
+    e.hp = e.maxHp = rival.hp * hpMul * (phase2 ? 1.45 : 1);
+    e.phase = phase2 ? 2 : 1;
+    e.speed = rival.speed * (phase2 ? 1.3 : 1);
+    e.dmg = rival.dmg;
+    e.shieldHp = phase2 ? rival.shield : 0;
+    e.spawnT = 0.7;
+    e.rivalCd = 0.8;
+    this.enemies.push(e);
+    this.burst(e.x, e.y, rival.color, 22, 90);
+    this.effects.push({ t: "ring", x: e.x, y: e.y, r: 4, max: 46, life: 0.45, dur: 0.45, color: rival.color });
+    this.setBanner("CHALLENGER APPEARED", `${rival.name} // ${rival.title}`, rival.color, 2.2);
+    this.say(e, rival.intro, rival.color, 2.6);
+    this.sfx.play("rivalIn");
+    this.shake = Math.max(this.shake, 4);
+    this.cb.onHaptic(40);
+    return e;
+  }
+
+  /** A comic speech bubble that follows its rival around. */
+  private say(e: Enemy, text: string, color: string, life: number) {
+    this.bubbles = this.bubbles.filter((b) => b.e !== e);
+    this.bubbles.push({ e, dy: -e.r - 20, text, color, life, max: life });
+  }
+
+  /** Removes every rival trace: entities, limbs, domes, vortexes, orbs, cracks and bubbles. */
+  private clearRivalFx() {
+    this.enemies = this.enemies.filter((e) => e.kind !== "rival");
+    this.limbs = [];
+    this.domes = [];
+    this.vortexes = [];
+    this.orbs = [];
+    this.pillars = [];
+    this.cracks = [];
+    this.streaks = [];
+    this.shocks = [];
+    this.warnings = [];
+    this.bubbles = [];
+    this.rivalPending = -1;
   }
 
   /* ------------------------------ Input ------------------------------ */
@@ -689,6 +825,8 @@ export class Engine {
   private clearInputs() {
     this.keys.clear();
     this.mouse.down = false;
+    this.beam = null;
+    this.sfx.stopBeam();
     this.touchAim = { x: 0, y: 0, held: false, pushed: false, tapped: false, since: 0, keepUntil: 0 };
     this.touchMove.x = 0;
     this.touchMove.y = 0;
@@ -810,8 +948,10 @@ export class Engine {
 
     this.updatePlayer(dt);
     if (this.status !== "playing") return;
+    this.updateBeam(dt);
+    if (this.status !== "playing") return;
 
-    const firing = this.wantsFire();
+    const firing = this.beam ? false : this.wantsFire();
     this.spin = clamp(this.spin + (firing && this.current === "vulcan" ? dt / 1.1 : -dt / 0.5), 0, 1);
     if (firing) this.fire();
     this.updateRail(dt);
@@ -825,6 +965,7 @@ export class Engine {
     this.updateDrone(dt);
     this.updatePickups(dt);
     this.updateFx(dt);
+    this.updateRivalFx(dt);
 
     if (this.queue.length) {
       this.enemies.push(...this.queue);
@@ -863,6 +1004,13 @@ export class Engine {
     p.kick = Math.max(0, p.kick - dt * 30);
     p.barrier = Math.max(0, p.barrier - dt);
     if (p.barrier > 0) p.hp = Math.min(p.maxHp, p.hp + 5 * dt);
+    p.surge = Math.max(0, p.surge - dt);
+    if (this.character === "vegeta" && p.surge <= 0 && p.hp > 0 && p.hp <= p.maxHp * 0.4) {
+      p.surge = 2.5;
+      this.addText("ROYAL SURGE", p.x, p.y - 14, "#ff2a9d", 8);
+      this.sfx.play("overdrive");
+    }
+    p.slow = Math.max(0, p.slow - dt);
     p.shieldDelay -= dt;
     if (this.character === "volt" && p.shieldDelay <= 0 && p.shield < p.maxShield) {
       p.shield = Math.min(p.maxShield, p.shield + 14 * dt);
@@ -891,8 +1039,9 @@ export class Engine {
         this.ghosts.push({ x: p.x, y: p.y, life: 0.3, flip: Math.cos(p.aim) < 0 });
       }
     } else {
-      p.x += mv.x * p.speed * dt;
-      p.y += mv.y * p.speed * dt;
+      const speedMul = (this.beam ? (this.beam.phase === "fire" ? 0.35 : 0.55) : 1) * (p.slow > 0 ? 0.6 : 1);
+      p.x += mv.x * p.speed * speedMul * dt;
+      p.y += mv.y * p.speed * speedMul * dt;
     }
     if (p.moving) p.walk += dt;
     for (const c of this.crates) {
@@ -917,19 +1066,25 @@ export class Engine {
     // Aim — a pushed stick wins, then the mouse when in use, otherwise auto-aim.
     const stick = this.touchAim;
     const usingMouse = this.mouse.active && !this.touchActive && (this.mouse.down || this.elapsed - this.mouse.moveAt < 2.5);
+    let desiredAim = p.aim;
     if (stick.held && Math.hypot(stick.x, stick.y) > AIM_DEADZONE) {
-      p.aim = Math.atan2(stick.y, stick.x);
+      desiredAim = Math.atan2(stick.y, stick.x);
     } else if (usingMouse) {
-      p.aim = Math.atan2(this.mouse.y - (p.y + 1), this.mouse.x - p.x);
+      desiredAim = Math.atan2(this.mouse.y - (p.y + 1), this.mouse.x - p.x);
     } else if (this.elapsed >= stick.keepUntil) {
       const t = this.nearestEnemy(p.x, p.y, AUTO_AIM_RANGE);
-      if (t) p.aim = Math.atan2(t.y - p.y, t.x - p.x);
-      else if (p.moving) p.aim = Math.atan2(mv.y, mv.x);
+      if (t) desiredAim = Math.atan2(t.y - p.y, t.x - p.x);
+      else if (p.moving) desiredAim = Math.atan2(mv.y, mv.x);
+    }
+    if (this.beam?.phase === "fire") {
+      p.aim += clamp(angDiff(desiredAim, p.aim), -2.4 * dt, 2.4 * dt);
+    } else {
+      p.aim = desiredAim;
     }
   }
 
   private useAbility() {
-    if (this.status !== "playing") return;
+    if (this.status !== "playing" || this.beam) return;
     const p = this.player;
     if (p.abilityCd > 0) return;
     const c = CHARACTERS[this.character];
@@ -984,12 +1139,133 @@ export class Engine {
       this.effects.push({ t: "ring", x: p.x, y: p.y, r: 4, max: BARRIER_RADIUS, life: 0.3, dur: 0.3, color: "#4fe08a" });
       this.addText("BARRIER", p.x, p.y - 14, "#8dffb8", 7);
       this.sfx.play("barrier");
+    } else if (this.character === "goku") {
+      this.startBeamAbility("kamehameha");
+    } else if (this.character === "vegeta") {
+      this.startBeamAbility("galick");
     } else {
       this.blinkStrike();
     }
     p.abilityCd = cd;
     p.abilityMax = cd;
   }
+
+  private startBeamAbility(kind: BeamKind) {
+    const def = BEAMS[kind];
+    this.beam = {
+      kind,
+      phase: "charge",
+      t: def.charge,
+      chargeTime: def.charge,
+      duration: def.duration,
+      radius: def.radius,
+      dps: def.dps,
+      tick: 0.1,
+      hitPowerful: false,
+    };
+    this.sfx.beamCharge(kind);
+    this.addText(kind === "kamehameha" ? "KAMEHAMEHA" : "GALICK GUN", this.player.x, this.player.y - 14, def.color, 8);
+  }
+
+  private beamOrigin() {
+    const p = this.player;
+    return { x: p.x + Math.cos(p.aim) * 9, y: p.y + Math.sin(p.aim) * 9 };
+  }
+
+  private beamTip() {
+    const origin = this.beamOrigin();
+    const dx = Math.cos(this.player.aim);
+    const dy = Math.sin(this.player.aim);
+    let range = 640;
+    if (dx > 0) range = Math.min(range, (AR - origin.x) / dx);
+    if (dx < 0) range = Math.min(range, (A.x - origin.x) / dx);
+    if (dy > 0) range = Math.min(range, (AB - origin.y) / dy);
+    if (dy < 0) range = Math.min(range, (A.y - origin.y) / dy);
+    range = Math.max(20, range);
+    return { ...origin, x: origin.x + dx * range, y: origin.y + dy * range, range, dx, dy };
+  }
+
+  private segmentDistance(x: number, y: number, x1: number, y1: number, x2: number, y2: number) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lengthSq = dx * dx + dy * dy;
+    const t = lengthSq ? clamp(((x - x1) * dx + (y - y1) * dy) / lengthSq, 0, 1) : 0;
+    return Math.hypot(x - (x1 + dx * t), y - (y1 + dy * t));
+  }
+
+  private updateBeam(dt: number) {
+    const beam = this.beam;
+    if (!beam) return;
+    beam.t -= dt;
+    if (beam.phase === "charge") {
+      const origin = this.beamOrigin();
+      for (let i = 0; i < 4; i++) {
+        const a = rand(0, TAU);
+        const dist = rand(12, 24);
+        this.addP(origin.x + Math.cos(a) * dist, origin.y + Math.sin(a) * dist, -Math.cos(a) * 55, -Math.sin(a) * 55, 0.22, beam.kind === "galick" ? "#ff2a9d" : "#7dfcff", 1, 1);
+      }
+      if (beam.t <= 0) {
+        beam.phase = "fire";
+        beam.t = beam.duration;
+        beam.tick = 0;
+        this.sfx.startBeam(beam.kind);
+        this.shake = Math.max(this.shake, 2);
+      }
+      return;
+    }
+    const tip = this.beamTip();
+    beam.tick -= dt;
+    for (let i = 0; i < 3; i++) {
+      const along = rand(0, tip.range);
+      this.addP(tip.x - tip.dx * along, tip.y - tip.dy * along, rand(-25, 25), rand(-25, 25), 0.22, beam.kind === "galick" ? "#ff2a9d" : "#00e5ff", 1, 2);
+    }
+    this.addP(tip.x, tip.y, rand(-40, 40), rand(-40, 40), 0.2, "#ffffff", 2, 2);
+    for (const shot of this.eShots) {
+      if (!shot.dead && this.segmentDistance(shot.x, shot.y, tip.x, tip.y, this.beamOrigin().x, this.beamOrigin().y) <= beam.radius + shot.r) {
+        shot.dead = true;
+        this.burst(shot.x, shot.y, "#ffffff", 3, 35);
+      }
+    }
+    if (beam.tick <= 0) {
+      beam.tick = 0.15;
+      const origin = this.beamOrigin();
+      const tickDamage = beam.dps * 0.15 * this.stats.dmg;
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0) continue;
+        if (this.segmentDistance(e.x, e.y, origin.x, origin.y, tip.x, tip.y) > beam.radius + e.r) continue;
+        if (e.kind === "boss" || e.elite || e.kind === "brute") beam.hitPowerful = true;
+        const roll = this.rollCrit();
+        this.damageEnemy(e, tickDamage, { dk: "plasma", crit: roll.crit, critMul: roll.mul, knock: 26, dirX: tip.dx, dirY: tip.dy, silent: !roll.crit });
+      }
+      for (const crate of this.crates) {
+        if (!crate.dead && this.segmentDistance(crate.x, crate.y, origin.x, origin.y, tip.x, tip.y) <= beam.radius + crate.r) {
+          this.damageCrate(crate, tickDamage * 0.35);
+        }
+      }
+    }
+    this.shake = Math.max(this.shake, beam.kind === "galick" ? 1.6 : 1.1);
+    if (beam.t <= 0) this.endBeam();
+  }
+
+  private endBeam() {
+    const beam = this.beam;
+    if (!beam) return;
+    this.beam = null;
+    this.sfx.stopBeam();
+    const def = BEAMS[beam.kind];
+    const tip = this.beamTip();
+    const radius = beam.hitPowerful ? def.impactRadius : def.impactRadius * 0.65;
+    const dmg = def.impactDamage * this.stats.dmg * (beam.hitPowerful ? 1 : 0.55);
+    if (beam.kind === "galick" || beam.hitPowerful) {
+      this.explosion(tip.x, tip.y, radius, dmg, { palette: beam.kind === "galick" ? "galick" : "kamehameha" });
+    } else {
+      this.effects.push({ t: "ring", x: tip.x, y: tip.y, r: 3, max: radius, life: 0.25, dur: 0.25, color: def.color });
+      this.burst(tip.x, tip.y, def.glow, 14, 70);
+    }
+    this.sfx.beamImpact(beam.kind);
+    this.shake = Math.max(this.shake, beam.kind === "galick" ? 6 : 4);
+  }
+
 
   /** Razor: appears behind an enemy, the one being aimed at if there is one, and cuts everything close by. */
   private blinkStrike() {
@@ -1018,6 +1294,8 @@ export class Engine {
     const p = this.player;
     if (p.invuln > 0 || p.dashT > 0 || p.phase > 0 || this.status !== "playing") return;
     if (this.character === "aegis") amount *= 0.85;
+    if (this.character === "vegeta") amount *= 0.85;
+    if (this.beam) amount *= 0.6;
     if (p.barrier > 0) amount *= 0.5;
     let rem = Math.round(amount);
     if (p.shield > 0) {
@@ -1115,8 +1393,17 @@ export class Engine {
     return { x: p.x + c * lx - s * ly, y: p.y + 1 + s * lx + c * ly };
   }
 
+  private heroRateMul() {
+    if (this.character === "goku") {
+      const p = this.player;
+      return (1 + p.spirit * 0.04) * (p.hp <= p.maxHp * 0.35 ? 1.15 : 1);
+    }
+    if (this.character === "vegeta" && this.player.surge > 0) return 1.25;
+    return 1;
+  }
+
   private fire() {
-    if (this.fireCd > 0 || this.railCharge >= 0) return;
+    if (this.fireCd > 0 || this.railCharge >= 0 || this.beam) return;
     const w = WEAPON_BY_ID[this.current];
     const s = this.inv[this.current];
     if (w.heat && s.overheated) return;
@@ -1130,7 +1417,7 @@ export class Engine {
       return;
     }
     const windUp = w.id === "vulcan" ? 2.8 - 1.8 * this.spin : 1;
-    this.fireCd = (w.rate * windUp) / (this.stats.rate * (this.player.overdrive > 0 ? 1.8 : 1));
+    this.fireCd = (w.rate * windUp) / (this.stats.rate * this.heroRateMul() * (this.player.overdrive > 0 ? 1.8 : 1));
     if (w.ammo) s.ammo--;
     if (w.heat) {
       s.heat += w.heat;
@@ -1160,9 +1447,10 @@ export class Engine {
     const pierceBonus = ["bullet", "pellet", "plasma", "shard", "slug", "needle"].includes(o.kind) ? this.stats.pierce : 0;
     for (const off of offs) {
       const life = o.life ?? 1.2;
+      const speed = o.speed * (this.character === "vegeta" ? 1.15 : 1);
       this.shots.push({
         kind: o.kind, x: mz.x + px * off, y: mz.y + py * off,
-        vx: Math.cos(o.angle) * o.speed, vy: Math.sin(o.angle) * o.speed,
+        vx: Math.cos(o.angle) * speed, vy: Math.sin(o.angle) * speed,
         r: o.r ?? 1.5, life, max: life, dmg: o.dmg * (offs.length > 1 ? 0.8 : 1), dk: o.dk,
         pierce: (o.pierce ?? 0) + pierceBonus, bounces: o.bounces ?? 0, hit: new Map(),
         crit: o.crit ?? false, critMul: o.critMul ?? 1, knock: o.knock ?? 40, color: o.color,
@@ -1269,6 +1557,28 @@ export class Engine {
         break;
       case "meteor":
         this.callMeteor(dmg, crit, mul);
+        break;
+      case "kiblast": {
+        this.kiSide = -this.kiSide;
+        const offset = this.kiSide * 2.5;
+        this.spawnShot({
+          ...base,
+          kind: "kiblast",
+          angle: a + (this.kiSide > 0 ? -0.025 : 0.025),
+          speed: w.speed * (this.kiSide > 0 ? 1.08 : 0.94),
+          r: 2.5,
+          pierce: 1,
+          knock: 35,
+          color: "#ffe14a",
+          x: mz.x - Math.sin(a) * offset,
+          y: mz.y + Math.cos(a) * offset,
+        });
+        break;
+      }
+      case "barrage":
+        for (let i = -1; i <= 1; i++) {
+          this.spawnShot({ ...base, kind: "barrage", angle: a + i * 0.035, speed: w.speed, r: 1.8, knock: 25, color: "#ffe14a" });
+        }
         break;
       default:
         break;
@@ -1487,6 +1797,8 @@ export class Engine {
         this.addP(s.x, s.y, rand(-6, 6), rand(-6, 6), 0.25, "#7dff6b", 1, 2);
       } else if (s.kind === "shard" && Math.random() < 0.4) {
         this.addP(s.x, s.y, 0, 0, 0.2, "#e3f8ff", 1, 0);
+      } else if ((s.kind === "kiblast" || s.kind === "barrage") && Math.random() < 0.6) {
+        this.addP(s.x, s.y, rand(-6, 6), rand(-6, 6), 0.2, s.color, 1, 2);
       } else if (s.kind === "grenade") {
         s.vx *= 1 - Math.min(1, dt * 1.4);
         s.vy *= 1 - Math.min(1, dt * 1.4);
@@ -1621,6 +1933,14 @@ export class Engine {
       b.life -= dt;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
+      if (b.fork && b.life <= 1.2) {
+        b.fork--;
+        for (const spread of [-0.5, 0.5]) {
+          const ang = Math.atan2(b.vy, b.vx) + spread;
+          const speed = Math.hypot(b.vx, b.vy) * 0.85;
+          this.eShots.push({ x: b.x, y: b.y, vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed, r: 2, life: 1.6, dmg: b.dmg, color: b.color, dead: false, fork: 0 });
+        }
+      }
       if (b.life <= 0 || b.x < A.x - 4 || b.x > AR + 4 || b.y < A.y - 4 || b.y > AB + 4) {
         b.dead = true;
         continue;
@@ -1728,6 +2048,14 @@ export class Engine {
       }
     }
     let final = amount * (o.crit ? o.critMul ?? 2 : 1) * (e.freeze > 0 ? 1.25 : 1);
+    if (this.character === "goku") {
+      const hp = this.player;
+      final *= (1 + hp.spirit * 0.04) * (hp.hp <= hp.maxHp * 0.35 ? 1.2 : 1);
+    }
+    if (this.character === "vegeta") {
+      if (e.elite || e.kind === "boss" || e.kind === "brute") final *= 1.25;
+      if (this.player.surge > 0) final *= 1.15;
+    }
     if (this.character === "razor" && e.hp < e.maxHp / 2) final *= 1.35;
     if (this.character === "glace" && !o.silent) e.slow = Math.max(e.slow, 0.9);
     if (e.shieldHp > 0) {
@@ -1833,12 +2161,23 @@ export class Engine {
         this.sfx.play("pickup");
       }
     }
+    if (e.kind === "rival" && e.rival) {
+      const pts = Math.round(e.rival.points * this.comboMult());
+      this.addScore(pts);
+      this.addText(`RIVAL DOWN +${pts}`, e.x, e.y - e.r - 16, e.rival.color, 9);
+      this.say(e, e.rival.defeat, e.rival.color, 2.4);
+      this.dropPickup("health", e.x - 10, e.y);
+      this.dropPickup("ammo", e.x + 10, e.y);
+      this.sfx.play("rivalDown");
+      this.cb.onHaptic(50);
+    }
     if (this.character === "nova") this.player.abilityCd = Math.max(0, this.player.abilityCd - 0.5);
+    if (this.character === "goku") this.player.spirit = Math.min(6, this.player.spirit + 1);
     if (this.stats.vamp > 0) this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.stats.vamp);
 
     const colors: Record<EnemyKind, string> = {
       grunt: "#c2463c", runner: "#ff8a3d", sniper: "#8c96a8", brute: "#6f7d5a", splitter: "#4fd17a",
-      mini: "#7dffa3", bomber: "#ff3355", mage: "#7a3cff", support: "#4dff88", boss: "#ff7a2f",
+      mini: "#7dffa3", bomber: "#ff3355", mage: "#7a3cff", support: "#4dff88", boss: "#ff7a2f", rival: "#ff5a4a",
     };
     this.burst(e.x, e.y, colors[e.kind], e.kind === "boss" ? 40 : 12, e.kind === "boss" ? 120 : 70);
     this.burst(e.x, e.y, "#ffffff", 4, 50);
@@ -2016,7 +2355,7 @@ export class Engine {
       slow: 0, freeze: 0, chill: 0, burn: 0, burnDps: 0, poison: 0, poisonDps: 0, dotAcc: 0, dotT: 0.45, kx: 0, ky: 0,
       strafe: Math.random() < 0.5 ? -1 : 1, fuse: 0, dist: 999, phase: 1, summonCd: 4, beamA: 0, beamT: 0, beamDir: 1,
       spiralN: 0, spiralT: 0, spiralA: 0, pattern: 0, shieldHp: 0, contactCd: 0, tpCd: rand(2, 3.5), dashT: 0,
-      links: [], dead: false,
+      links: [], dead: false, rival: null, rivalCd: 1.2, zone: null,
     };
   }
 
@@ -2066,6 +2405,14 @@ export class Engine {
 
   private updateSpawning(dt: number) {
     if (this.clearTimer >= 0) return;
+    if (this.rivalPending > 0) {
+      this.rivalPending -= dt;
+      if (this.rivalPending <= 0) {
+        this.rivalPending = -1;
+        const rival = RIVAL_BY_STAGE[this.stage.id];
+        if (rival) this.spawnRival(rival, this.bossWave);
+      }
+    }
     if (this.bossPending > 0) {
       this.bossPending -= dt;
       if (this.bossPending <= 0) {
@@ -2280,13 +2627,19 @@ export class Engine {
           my = (e as Enemy & { _my?: number })._my ?? 0;
           spd = e.speed * sm;
           break;
+        case "rival":
+          this.updateRival(e, dt, d, nx, ny);
+          mx = (e as Enemy & { _mx?: number })._mx ?? 0;
+          my = (e as Enemy & { _my?: number })._my ?? 0;
+          spd = e.speed * sm;
+          break;
       }
 
       e.x += mx * spd * dt;
       e.y += my * spd * dt;
       this.clampEnemy(e);
 
-      const canTouch = e.kind !== "sniper" && e.kind !== "bomber" && (!MELEE.has(e.kind) || e.dashT > 0);
+      const canTouch = e.kind !== "sniper" && e.kind !== "bomber" && e.kind !== "rival" && (!MELEE.has(e.kind) || e.dashT > 0);
       if (canTouch && d < p.r + e.r + 1 && e.contactCd <= 0 && p.phase <= 0) {
         this.hurtPlayer(e.dmg);
         e.contactCd = 0.85;
@@ -2608,7 +2961,7 @@ export class Engine {
       shield: Math.ceil(p.shield),
       maxShield: Math.max(p.maxShield, Math.ceil(p.shield)),
       abilityPct: p.abilityMax > 0 ? 1 - p.abilityCd / p.abilityMax : 1,
-      abilityActive: p.overdrive > 0 || p.phase > 0 || p.barrier > 0 || p.nextCrit || this.drone !== null,
+      abilityActive: p.overdrive > 0 || p.phase > 0 || p.barrier > 0 || p.nextCrit || this.drone !== null || this.beam !== null,
       soundOn: this.sfx.enabled,
       choices: this.choices,
       weapon: weapon.id,
@@ -2616,6 +2969,12 @@ export class Engine {
       weaponLeft: left,
       weaponLow: slot.overheated || (weapon.ammo > 0 && left < 0.25),
       carried: WEAPONS.filter((w) => this.inv[w.id].owned).map((w) => ({ id: w.id, tier: this.inv[w.id].tier, empty: !this.usable(w.id) })),
+      rival: (() => {
+        const rivalEnemy = this.enemies.find((e) => e.kind === "rival" && !e.dead && e.rival);
+        return rivalEnemy?.rival
+          ? { name: rivalEnemy.rival.name, left: Math.max(0, rivalEnemy.hp / rivalEnemy.maxHp), phase: rivalEnemy.phase, color: rivalEnemy.rival.color }
+          : null;
+      })(),
       fps: Math.round(this.fps),
     });
   }
@@ -2645,16 +3004,20 @@ export class Engine {
     this.drawPickups();
     this.drawHoles();
     this.drawTelegraphs();
+    this.drawRivalTelegraphs();
     this.drawGhosts();
     this.drawEnemies();
     this.drawShots();
     if (this.status === "menu") this.drawPatrol();
     else if (this.status !== "gameover") this.drawPlayer();
+    this.drawBeam();
     this.drawDrone();
     this.drawMeteors();
     this.drawEffects();
     this.drawParticles();
     this.drawTexts();
+    this.drawRivalFx();
+    this.drawBubbles();
     ctx.restore();
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -2931,6 +3294,13 @@ export class Engine {
         ctx.globalAlpha = 1;
       }
 
+      if (e.kind === "rival" && e.rival) {
+        // Flash only in the last moment before an attack, so the tell stays readable.
+        const flash = e.flash > 0 || (e.tele > 0 && e.tele < 0.18 && Math.floor(this.time * 24) % 2 === 0);
+        this.sprite(rivalSprite(e.rival.id, e.phase, flash), e.x, e.y + hover, p.x < e.x, spawnA);
+        this.drawRivalExtras(e);
+        continue;
+      }
       const teleFlash = e.tele > 0 && Math.floor(this.time * 20) % 2 === 0;
       const fuseFlash = e.fuse > 0 && Math.floor(this.time * 30) % 2 === 0;
       const spr = enemySprite(e.kind, e.elite, e.flash > 0 || teleFlash || fuseFlash, e.kind === "boss" && this.stage.num ? this.stage.theme.glow[0] : "");
@@ -3101,6 +3471,20 @@ export class Engine {
           ctx.fillRect(Math.round(s.x - Math.cos(a) * 5) - 1, Math.round(s.y - Math.sin(a) * 5) - 1, 2, 2);
           break;
         }
+        case "kiblast":
+          ctx.fillStyle = "#ffd34d";
+          ctx.fillRect(x - 3, y - 3, 7, 7);
+          ctx.fillStyle = "#fff1c9";
+          ctx.fillRect(x - 2, y - 2, 5, 5);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(x - 1, y - 1, 3, 3);
+          break;
+        case "barrage":
+          ctx.fillStyle = "#ffe14a";
+          ctx.fillRect(x - 2, y - 2, 5, 5);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(x - 1, y - 1, 3, 3);
+          break;
         case "reflect":
           ctx.fillStyle = "#ffe36b";
           ctx.fillRect(x - 2, y - 2, 4, 4);
@@ -3121,6 +3505,37 @@ export class Engine {
     ctx.globalCompositeOperation = "source-over";
   }
 
+  private auraColors(): { main: string; glow: string } | null {
+    if (this.character === "goku" && (this.beam || this.player.hp <= this.player.maxHp * 0.35)) {
+      return { main: "#ffe14a", glow: "#00e5ff" };
+    }
+    if (this.character === "vegeta" && (this.beam || this.player.surge > 0)) {
+      return { main: "#c026ff", glow: "#ff2a9d" };
+    }
+    return null;
+  }
+
+  private drawAura() {
+    const aura = this.auraColors();
+    if (!aura) return;
+    const ctx = this.ctx;
+    const p = this.player;
+    const flicker = Math.sin(this.time * 18 + p.x) * 1.5;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.35 + 0.15 * Math.sin(this.time * 22);
+    this.pixelCircle(p.x, p.y, 11 + flicker, aura.main, 2);
+    ctx.globalAlpha = 0.5 + 0.2 * Math.sin(this.time * 26);
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * TAU + this.time * 1.7;
+      const x = p.x + Math.cos(a) * 9;
+      const y = p.y + Math.sin(a) * 9 - 2;
+      ctx.fillStyle = i % 2 ? aura.main : aura.glow;
+      ctx.fillRect(Math.round(x), Math.round(y - 3), 2, 6);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
   private drawPlayer() {
     const ctx = this.ctx;
     const p = this.player;
@@ -3130,6 +3545,7 @@ export class Engine {
     const x = Math.round(p.x);
     const y = Math.round(p.y);
     const pal = CHARACTERS[this.character].palette;
+    this.drawAura();
 
     ctx.fillStyle = "rgba(0,0,0,0.4)";
     ctx.fillRect(x - 5, y + 6, 11, 2);
@@ -3144,9 +3560,10 @@ export class Engine {
     ctx.globalAlpha = 1;
 
     const aimBehind = Math.sin(p.aim) < -0.3;
-    if (aimBehind) this.drawHeldWeapon();
+    if (!this.beam && aimBehind) this.drawHeldWeapon();
     this.sprite(characterSprite(this.character), x, y - 2, flip, alpha);
-    if (!aimBehind) this.drawHeldWeapon();
+    if (!this.beam && !aimBehind) this.drawHeldWeapon();
+    if (this.beam) this.drawBeamHands();
 
     if (p.overdrive > 0) {
       ctx.globalAlpha = 0.5 + 0.3 * Math.sin(this.time * 18);
@@ -3166,6 +3583,69 @@ export class Engine {
       this.pixelCircle(x, y - 1, 9, "#4fc3ff", 1);
       ctx.globalAlpha = 1;
     }
+  }
+
+  /** Palms together at the side of the hero while charging, then one hand each side of the beam. */
+  private drawBeamHands() {
+    const ctx = this.ctx;
+    const p = this.player;
+    const beam = this.beam;
+    if (!beam) return;
+    const def = BEAMS[beam.kind];
+    const origin = this.beamOrigin();
+    const px = -Math.sin(p.aim);
+    const py = Math.cos(p.aim);
+    const hands = [-3.5, 3.5].map((side) => ({ x: origin.x + px * side, y: origin.y + py * side }));
+    ctx.fillStyle = CHARACTERS[this.character].palette.a;
+    for (const hand of hands) ctx.fillRect(Math.round(hand.x) - 1, Math.round(hand.y) - 1, 3, 3);
+    if (beam.phase === "charge") {
+      const progress = 1 - beam.t / beam.chargeTime;
+      const r = 3 + progress * 3;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.45 + progress * 0.4;
+      this.pixelCircle(origin.x, origin.y, r + 3, def.glow, 1);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = def.color;
+      ctx.fillRect(Math.round(origin.x - r), Math.round(origin.y - r), Math.round(r * 2), Math.round(r * 2));
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(Math.round(origin.x) - 1, Math.round(origin.y) - 1, 3, 3);
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  private drawBeam() {
+    const beam = this.beam;
+    if (!beam || beam.phase !== "fire") return;
+    const def = BEAMS[beam.kind];
+    const ctx = this.ctx;
+    const origin = this.beamOrigin();
+    const tip = this.beamTip();
+    const px = -Math.sin(this.player.aim);
+    const py = Math.cos(this.player.aim);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.28;
+    this.pixelLine(origin.x, origin.y, tip.x, tip.y, def.glow, Math.round(beam.radius * 2 + 6), 2);
+    ctx.globalAlpha = 0.75;
+    this.pixelLine(origin.x, origin.y, tip.x, tip.y, def.color, Math.round(beam.radius * 2), 2);
+    ctx.globalAlpha = 1;
+    this.pixelLine(origin.x, origin.y, tip.x, tip.y, "#ffffff", Math.max(2, Math.round(beam.radius * 0.55)), 1);
+    const segments = Math.max(4, Math.floor(tip.range / 24));
+    for (let arc = 0; arc < 2; arc++) {
+      let prev = { x: origin.x, y: origin.y };
+      for (let i = 1; i <= segments; i++) {
+        const t = i / segments;
+        const off = Math.sin(this.time * 28 + i * 0.9 + arc * 2.3) * 3.2;
+        const next = { x: origin.x + (tip.x - origin.x) * t + px * off, y: origin.y + (tip.y - origin.y) * t + py * off };
+        this.pixelLine(prev.x, prev.y, next.x, next.y, arc === 0 ? def.glow : "#ffffff", 1, 1);
+        prev = next;
+      }
+    }
+    const flare = 5 + Math.sin(this.time * 30) * 1.5;
+    ctx.globalAlpha = 0.7;
+    this.pixelCircle(tip.x, tip.y, flare, def.color, 1);
+    ctx.globalAlpha = 1;
+    this.pixelCircle(tip.x, tip.y, 3, "#ffffff", 1);
+    ctx.globalCompositeOperation = "source-over";
   }
 
   private drawHeldWeapon() {
@@ -3292,6 +3772,684 @@ export class Engine {
       this.text(t.text, clamp(t.x, A.x + half, AR - half), t.y, t.color, size, "center");
     }
     this.ctx.globalAlpha = 1;
+  }
+
+  /** Telegraph durations, one beat long enough to read on a phone. */
+  private static RIVAL_TELE: Record<string, number> = {
+    pistol: 0.55, gatling: 0.65, whip: 0.5, combo: 0.5, skywalk: 0.55, diable: 0.7,
+    onigiri: 0.6, phoenix: 0.6, tatsumaki: 0.55, room: 0.6, shambles: 0.45, takt: 0.6,
+    gamma: 0.55, elthor: 0.7, blink: 0.3, vari: 0.6, raigo: 0.6, kurouzu: 0.6,
+    absorb: 0.55, quake: 0.75, gag: 0.5,
+  };
+
+  private updateRival(e: Enemy, dt: number, d: number, nx: number, ny: number) {
+    const r = e.rival!;
+    const ext = e as Enemy & { _mx?: number; _my?: number };
+    ext._mx = 0;
+    ext._my = 0;
+    if (e.phase === 1 && e.hp <= e.maxHp * r.phaseAt) {
+      e.phase = 2;
+      e.speed *= 1.3;
+      e.beamT = 0;
+      this.say(e, r.phase2Text, r.color, 2.2);
+      this.setBanner("RIVAL POWER-UP", `${r.name} // PHASE 2`, r.color, 1.8);
+      this.sfx.play("rivalIn");
+      this.effects.push({ t: "ring", x: e.x, y: e.y, r: 4, max: 52, life: 0.5, dur: 0.5, color: r.color });
+      this.shake = Math.max(this.shake, 5);
+    }
+    if (e.tele > 0) {
+      e.tele -= dt;
+      if (e.tele <= 0) {
+        const name = e.teleKind;
+        e.teleKind = "";
+        this.rivalAttack(e, name);
+      }
+      return;
+    }
+    if (e.beamT > 0) {
+      // Tatsumaki: spins in place, slicing close targets and swatting small shots away.
+      e.beamT -= dt;
+      e.rivalCd = Math.max(e.rivalCd, 0.8);
+      if (Math.random() < 0.6) this.addP(e.x + rand(-15, 15), e.y + rand(-18, 12), rand(-30, 30), rand(-40, 0), 0.3, "#7dffcf", 1, 1);
+      for (const shot of this.shots) {
+        if (!shot.dead && Math.hypot(shot.x - e.x, shot.y - e.y) < 16) {
+          shot.dead = true;
+          this.burst(shot.x, shot.y, "#7dffcf", 3, 40);
+        }
+      }
+      if (Math.random() < 0.25 && d < 34) this.hurtPlayer(e.dmg * 0.3);
+      return;
+    }
+    e.rivalCd -= dt;
+    if (e.rivalCd <= 0) {
+      const list = e.phase >= 2 ? r.attacks2 : r.attacks;
+      let name = list[e.pattern % list.length];
+      e.pattern++;
+      if (r.id === "zoro" && Math.random() < 0.12) name = "gag";
+      e.teleKind = name;
+      e.tele = e.teleMax = Engine.RIVAL_TELE[name] ?? 0.55;
+      e.rivalCd = (e.phase >= 2 ? 1.2 : 2.3) * rand(0.9, 1.15);
+      this.rivalTelegraph(e, name);
+      return;
+    }
+    // Movement: hold a fighting range and drift sideways; Luffy bounces as he closes in.
+    const want = r.id === "teach" ? 70 : r.id === "law" || r.id === "enel" ? 130 : 95;
+    if (d > want + 20) { ext._mx = nx; ext._my = ny; }
+    else if (d < want - 20) { ext._mx = -nx; ext._my = -ny; }
+    else { ext._mx = -ny * e.strafe; ext._my = nx * e.strafe; }
+    if (r.id === "luffy") {
+      ext._mx += Math.sin(e.age * 7) * -ny * 0.5;
+      ext._my += Math.sin(e.age * 7) * nx * 0.5;
+    }
+  }
+
+  /** Shows the dodgeable warning shape for an attack, and remembers where it will land. */
+  private rivalTelegraph(e: Enemy, name: string) {
+    const r = e.rival!;
+    const p = this.player;
+    const a = Math.atan2(p.y - e.y, p.x - e.x);
+    e.aimA = a;
+    e.dist = Math.hypot(p.x - e.x, p.y - e.y);
+    const color = r.color;
+    const warn = (kind: string, x: number, y: number, ang: number, rad: number) =>
+      this.warnings.push({ kind, x, y, a: ang, r: rad, life: e.teleMax, max: e.teleMax, color });
+    if (name === "elthor" || name === "raigo" || name === "kurouzu") e.zone = { x: p.x, y: p.y };
+    switch (name) {
+      case "pistol": case "gamma": case "combo": case "onigiri": case "blink":
+        warn("line", e.x, e.y, a, name === "gamma" ? 4 : 6);
+        break;
+      case "gatling": case "phoenix": case "vari": case "takt":
+        warn("cone", e.x, e.y, a, 44);
+        break;
+      case "whip": warn("arc", e.x, e.y, a, 48); break;
+      case "diable": case "tatsumaki": warn("arc", e.x, e.y, a, 32); break;
+      case "skywalk": warn("ring", e.x, e.y, 0, 24); break;
+      case "room": warn("dome", e.x, e.y, 0, e.phase >= 2 ? 110 : 85); break;
+      case "elthor": warn("zone", p.x, p.y, 0, 26); break;
+      case "raigo": warn("zone", p.x, p.y, 0, 30); break;
+      case "kurouzu": warn("vortex", p.x, p.y, 0, 34); break;
+      case "quake": warn("fist", e.x, e.y, 0, 40); break;
+      case "absorb": warn("palm", e.x, e.y, a, 18); break;
+      case "gag": this.say(e, "?", "#ffe14a", 0.7); break;
+    }
+    const sound: Record<string, SfxName> = {
+      pistol: "rivalPistol", gatling: "rivalGatling", whip: "rivalWhip", combo: "sanjiKick",
+      skywalk: "skywalk", diable: "diable", onigiri: "onigiri", phoenix: "phoenix", tatsumaki: "tatsumaki",
+      room: "room", shambles: "shambles", takt: "takt", gamma: "gamma", elthor: "elthor", blink: "enelBlink",
+      vari: "vari", raigo: "raigo", kurouzu: "kurouzu", absorb: "absorb", quake: "quake",
+    };
+    this.sfx.play(sound[name] ?? "laser");
+  }
+
+  private rivalAttack(e: Enemy, name: string) {
+    const r = e.rival!;
+    const p = this.player;
+    const a = e.aimA;
+    const two = e.phase >= 2;
+    const dirX = Math.cos(a);
+    const dirY = Math.sin(a);
+    const lineHit = (x2: number, y2: number, radius: number, dmg: number, knock = 120) => {
+      if (this.segmentDistance(p.x, p.y, e.x, e.y, x2, y2) > radius + p.r) return;
+      this.hurtPlayer(dmg);
+      p.x = clamp(p.x + dirX * knock * 0.12, A.x + p.r, AR - p.r);
+      p.y = clamp(p.y + dirY * knock * 0.12, A.y + p.r, AB - p.r);
+    };
+    const near = (x: number, y: number, radius: number) => Math.hypot(p.x - x, p.y - y) < radius + p.r;
+    const stepTo = (x: number, y: number) => {
+      e.x = clamp(x, A.x + e.r, AR - e.r);
+      e.y = clamp(y, A.y + e.r, AB - e.r);
+    };
+    switch (name) {
+      case "gag":
+        this.say(e, "I'M NOT LOST!", r.color, 1.2);
+        break;
+      // Luffy
+      case "pistol": {
+        const tip = { x: e.x + dirX * Math.max(40, e.dist), y: e.y + dirY * Math.max(40, e.dist) };
+        this.limbs.push({ x1: e.x, y1: e.y, x2: tip.x, y2: tip.y, r: 4, life: 0.34, max: 0.34, color: r.color });
+        this.burst(tip.x, tip.y, "#ffd34d", 6, 60);
+        lineHit(tip.x, tip.y, 9, e.dmg, 150);
+        break;
+      }
+      case "gatling": {
+        const n = two ? 8 : 6;
+        for (let i = 0; i < n; i++) {
+          const ang = a + (i - (n - 1) / 2) * 0.16;
+          const tip = { x: e.x + Math.cos(ang) * (120 + i * 12), y: e.y + Math.sin(ang) * (120 + i * 12) };
+          this.limbs.push({ x1: e.x, y1: e.y, x2: tip.x, y2: tip.y, r: 2, life: 0.18 + i * 0.02, max: 0.34, color: r.color });
+          lineHit(tip.x, tip.y, 8, e.dmg * 0.5, 40);
+        }
+        break;
+      }
+      case "whip": {
+        this.effects.push({ t: "ring", x: e.x, y: e.y, r: 8, max: 48, life: 0.3, dur: 0.3, color: r.color });
+        if (near(e.x, e.y, 52)) {
+          this.hurtPlayer(e.dmg);
+          p.x = clamp(p.x + dirX * 26, A.x + p.r, AR - p.r);
+          p.y = clamp(p.y + dirY * 26, A.y + p.r, AB - p.r);
+        }
+        break;
+      }
+      // Sanji
+      case "combo": {
+        const trail = two ? "#ff7a2f" : "#bfefff";
+        for (let i = 0; i < 3; i++) {
+          this.effects.push({ t: "slash", x: e.x + (p.x - e.x) * (i / 3), y: e.y + (p.y - e.y) * (i / 3), a: a + rand(-0.5, 0.5), r: 20, life: 0.16, dur: 0.16, color: trail });
+        }
+        stepTo(p.x - dirX * 12, p.y - dirY * 12);
+        if (near(e.x, e.y, 22)) this.hurtPlayer(e.dmg);
+        break;
+      }
+      case "skywalk": {
+        for (let i = 0; i < 3; i++) this.effects.push({ t: "ring", x: e.x, y: e.y - i * 5, r: 3 + i * 2, max: 18 + i * 4, life: 0.25, dur: 0.25, color: "#ffffff" });
+        stepTo(p.x + rand(-30, 30), p.y + rand(-24, 10));
+        this.effects.push({ t: "ring", x: e.x, y: e.y, r: 4, max: 30, life: 0.3, dur: 0.3, color: "#ffffff" });
+        this.shake = Math.max(this.shake, 4);
+        if (near(e.x, e.y, 30)) this.hurtPlayer(e.dmg);
+        break;
+      }
+      case "diable": {
+        e.beamT = 0.9;
+        for (let i = -1; i <= 1; i++) this.fireEShot(e.x, e.y, a + i * 0.28, 120, e.dmg * 0.8, "#ff7a2f", 4);
+        for (let i = 0; i < 4; i++) this.streaks.push({ x: e.x + rand(-14, 14), y: e.y + rand(-10, 10), a: a + rand(-0.6, 0.6), life: 3, max: 3, color: "#ff7a2f" });
+        this.say(e, "MOUTON SHOT!", r.color, 1.2);
+        break;
+      }
+      // Zoro
+      case "onigiri": {
+        for (let i = 0; i < 3; i++) {
+          this.effects.push({ t: "slash", x: e.x + (p.x - e.x) * (i / 3), y: e.y + (p.y - e.y) * (i / 3), a: a + (i - 1) * 0.4, r: 24, life: 0.2, dur: 0.2, color: "#7dffcf" });
+        }
+        stepTo(p.x + dirX * 34, p.y + dirY * 34);
+        if (near(e.x, e.y, 26)) this.hurtPlayer(e.dmg * (two ? 1.2 : 1));
+        break;
+      }
+      case "phoenix":
+        for (let i = -1; i <= 1; i++) this.fireEShot(e.x, e.y, a + i * 0.3, 130, e.dmg * 0.7, "#7dffcf", 5);
+        break;
+      case "tatsumaki":
+        e.beamT = 1.1;
+        this.say(e, "TATSUMAKI!", r.color, 1.2);
+        break;
+      // Law
+      case "room":
+        this.domes.push({ x: e.x, y: e.y, r: two ? 110 : 85, life: 7, max: 7 });
+        break;
+      case "shambles": {
+        if (!this.domes.some((dm) => this.inDome(dm, e.x, e.y))) break;
+        const ang = a + (Math.random() < 0.5 ? 1.3 : -1.3);
+        const tx = p.x + Math.cos(ang) * 42;
+        const ty = p.y + Math.sin(ang) * 42;
+        for (let i = 0; i <= 8; i++) this.addP(e.x + (tx - e.x) * (i / 8), e.y + (ty - e.y) * (i / 8), 0, 0, 0.3, "#22d3ee", 2, 0);
+        stepTo(tx, ty);
+        this.say(e, "SHAMBLES!", r.color, 1.2);
+        break;
+      }
+      case "takt": {
+        const n = two ? 4 : 2;
+        for (let i = 0; i < n; i++) this.fireEShot(e.x, e.y, a + rand(-0.4, 0.4), 105, e.dmg * 0.7, "#8b96a8", 4);
+        break;
+      }
+      case "gamma": {
+        const tip = { x: e.x + dirX * 130, y: e.y + dirY * 130 };
+        this.effects.push({ t: "beam", x1: e.x, y1: e.y, x2: tip.x, y2: tip.y, life: 0.14, dur: 0.14, color: "#22d3ee", size: 3 });
+        for (let i = 0; i < 4; i++) {
+          this.effects.push({ t: "arc", pts: [[tip.x + rand(-8, 8), tip.y + rand(-8, 8)], [tip.x + rand(-18, 18), tip.y + rand(-18, 18)]], life: 0.18, dur: 0.18, color: "#7dfcff" });
+        }
+        lineHit(tip.x, tip.y, 7, e.dmg, 60);
+        if (this.segmentDistance(p.x, p.y, e.x, e.y, tip.x, tip.y) < 10 + p.r) p.slow = 1.2;
+        stepTo(e.x + dirX * 30, e.y + dirY * 30);
+        break;
+      }
+      // Enel
+      case "elthor": {
+        const zx = e.zone?.x ?? p.x;
+        const zy = e.zone?.y ?? p.y;
+        e.zone = null;
+        this.pillars.push({ x: zx, y: zy, life: 0.35, max: 0.35 });
+        this.effects.push({ t: "ring", x: zx, y: zy, r: 3, max: 26, life: 0.3, dur: 0.3, color: "#7dfcff" });
+        for (let i = 0; i < 14; i++) this.addP(zx + rand(-10, 10), zy + rand(-10, 10), rand(-70, 70), rand(-70, 70), 0.3, pick(["#7dfcff", "#ffffff"]), 2, 2);
+        this.shake = Math.max(this.shake, 6);
+        if (near(zx, zy, 26)) this.hurtPlayer(e.dmg * 1.2);
+        break;
+      }
+      case "blink": {
+        const ox = e.x;
+        const oy = e.y;
+        const ang = a + (Math.random() < 0.5 ? 1.4 : -1.4);
+        stepTo(p.x + Math.cos(ang) * 46, p.y + Math.sin(ang) * 46);
+        this.bolt(ox, oy, e.x, e.y, "#7dfcff");
+        if (near(e.x, e.y, 24)) this.hurtPlayer(e.dmg * 0.6);
+        break;
+      }
+      case "vari": {
+        const n = two ? 8 : 6;
+        for (let i = 0; i < n; i++) {
+          const ang = (i / n) * TAU + rand(-0.1, 0.1);
+          this.eShots.push({ x: e.x, y: e.y, vx: Math.cos(ang) * 110, vy: Math.sin(ang) * 110, r: 3, life: 2.4, dmg: e.dmg * 0.6, color: "#7dfcff", dead: false, fork: two ? 1 : 0 });
+        }
+        break;
+      }
+      case "raigo": {
+        const zx = e.zone?.x ?? p.x;
+        const zy = e.zone?.y ?? p.y;
+        e.zone = null;
+        this.orbs.push({ x: zx, y: zy, vx: 0, vy: 0, life: 4.5, max: 4.5, tick: 0.6, dmg: e.dmg * 0.5 });
+        break;
+      }
+      // Teach
+      case "kurouzu": {
+        const zx = e.zone?.x ?? p.x;
+        const zy = e.zone?.y ?? p.y;
+        e.zone = null;
+        this.vortexes.push({ x: zx, y: zy, r: 34, life: 2.2, max: 2.2, dmg: e.dmg * 0.5 });
+        break;
+      }
+      case "absorb": {
+        e.shieldHp += two ? 20 : 14;
+        for (const shot of this.shots) {
+          if (Math.hypot(shot.x - e.x, shot.y - e.y) < 70) {
+            shot.vx *= 0.45;
+            shot.vy *= 0.45;
+          }
+        }
+        this.effects.push({ t: "ring", x: e.x, y: e.y, r: 6, max: 40, life: 0.4, dur: 0.4, color: "#c026ff" });
+        for (let i = -1; i <= 1; i++) this.fireEShot(e.x, e.y, a + i * 0.3, 95, e.dmg * 0.6, "#c026ff", 3);
+        break;
+      }
+      case "quake": {
+        const segs: [number, number][][] = [];
+        for (let k = 0; k < 5; k++) {
+          const line: [number, number][] = [];
+          let x = e.x;
+          let y = e.y;
+          const ang = rand(0, TAU);
+          for (let i = 0; i < 7; i++) {
+            x += Math.cos(ang + rand(-0.5, 0.5)) * 58;
+            y += Math.sin(ang + rand(-0.5, 0.5)) * 58;
+            line.push([x, y]);
+          }
+          segs.push(line);
+        }
+        this.cracks.push({ x: e.x, y: e.y, life: 1.1, max: 1.1, segs });
+        this.shocks.push({ x: e.x, y: e.y, r: 6, max: 190, life: 0.75, dur: 0.75, dmg: e.dmg * 1.3, hit: false });
+        this.shake = Math.max(this.shake, 11);
+        this.hitstop = Math.max(this.hitstop, 0.04);
+        this.say(e, "QUAKE!", r.color, 1.4);
+        break;
+      }
+    }
+  }
+
+  private inDome(dome: Dome, x: number, y: number) {
+    const rx = (x - dome.x) / dome.r;
+    const ry = (y - dome.y) / (dome.r * 0.42);
+    return rx * rx + ry * ry <= 1;
+  }
+
+  private updateRivalFx(dt: number) {
+    const p = this.player;
+    for (const w of this.warnings) w.life -= dt;
+    this.warnings = this.warnings.filter((w) => w.life > 0);
+    for (const b of this.bubbles) b.life -= dt;
+    this.bubbles = this.bubbles.filter((b) => b.life > 0);
+    for (const l of this.limbs) l.life -= dt;
+    this.limbs = this.limbs.filter((l) => l.life > 0);
+    for (const d of this.domes) d.life -= dt;
+    this.domes = this.domes.filter((d) => d.life > 0);
+    for (const pl of this.pillars) pl.life -= dt;
+    this.pillars = this.pillars.filter((pl) => pl.life > 0);
+    for (const st of this.streaks) st.life -= dt;
+    this.streaks = this.streaks.filter((st) => st.life > 0);
+    for (const c of this.cracks) c.life -= dt;
+    this.cracks = this.cracks.filter((c) => c.life > 0);
+    for (const v of this.vortexes) {
+      v.life -= dt;
+      const dx = v.x - p.x;
+      const dy = v.y - p.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < v.r + 30) {
+        const pull = (1 - d / (v.r + 30)) * 130;
+        p.x = clamp(p.x + (dx / d) * pull * dt, A.x + p.r, AR - p.r);
+        p.y = clamp(p.y + (dy / d) * pull * dt, A.y + p.r, AB - p.r);
+      }
+      if (Math.random() < 0.5) {
+        const ang = rand(0, TAU);
+        this.addP(v.x + Math.cos(ang) * v.r, v.y + Math.sin(ang) * v.r, -Math.cos(ang) * 45, -Math.sin(ang) * 45, 0.35, pick(["#c026ff", "#4a1d9e"]), 2, 1);
+      }
+      if (v.life <= 0) {
+        this.effects.push({ t: "ring", x: v.x, y: v.y, r: 4, max: 48, life: 0.35, dur: 0.35, color: "#c026ff" });
+        for (let i = 0; i < 18; i++) {
+          const ang = rand(0, TAU);
+          this.addP(v.x, v.y, Math.cos(ang) * rand(40, 140), Math.sin(ang) * rand(40, 140), 0.45, pick(["#c026ff", "#2a2333", "#ffffff"]), 2, 2);
+        }
+        if (near(p.x, p.y, v.x, v.y, 48)) this.hurtPlayer(v.dmg);
+        this.shake = Math.max(this.shake, 4);
+      }
+    }
+    this.vortexes = this.vortexes.filter((v) => v.life > 0);
+    for (const o of this.orbs) {
+      o.life -= dt;
+      const dx = p.x - o.x;
+      const dy = p.y - o.y;
+      const d = Math.hypot(dx, dy) || 1;
+      o.vx += (dx / d) * 26 * dt;
+      o.vy += (dy / d) * 26 * dt;
+      o.x += o.vx * dt;
+      o.y += o.vy * dt;
+      o.tick -= dt;
+      if (o.tick <= 0) {
+        o.tick = 0.75;
+        this.fireEShot(o.x, o.y, Math.PI / 2 + rand(-0.5, 0.5), 130, o.dmg, "#ffe14a", 2);
+        this.sfx.play("vari");
+      }
+      if (Math.random() < 0.4) this.addP(o.x + rand(-10, 10), o.y + rand(-10, 10), rand(-10, 10), rand(-30, -10), 0.4, pick(["#3a3f4f", "#7dfcff"]), 2, 1);
+      if (o.life <= 0) {
+        this.effects.push({ t: "ring", x: o.x, y: o.y, r: 4, max: 30, life: 0.3, dur: 0.3, color: "#7dfcff" });
+        this.burst(o.x, o.y, "#7dfcff", 12, 70);
+      }
+    }
+    this.orbs = this.orbs.filter((o) => o.life > 0);
+    for (const sh of this.shocks) {
+      sh.life -= dt;
+      sh.r = sh.max * (1 - sh.life / sh.dur);
+      if (!sh.hit && Math.abs(Math.hypot(p.x - sh.x, p.y - sh.y) - sh.r) < 10) {
+        sh.hit = true;
+        this.hurtPlayer(sh.dmg);
+      }
+    }
+    this.shocks = this.shocks.filter((sh) => sh.life > 0);
+
+    function near(px: number, py: number, x: number, y: number, radius: number) {
+      return Math.hypot(px - x, py - y) < radius + 5;
+    }
+  }
+
+  /* ------------------------------ Rival rendering ------------------------------ */
+
+  private pixelCapsule(x1: number, y1: number, x2: number, y2: number, radius: number, color: string) {
+    const ctx = this.ctx;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / Math.max(1, radius)));
+    ctx.fillStyle = color;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = Math.round(x1 + dx * t);
+      const y = Math.round(y1 + dy * t);
+      ctx.fillRect(x - radius, y - radius, radius * 2 + 1, radius * 2 + 1);
+    }
+  }
+
+  private pixelArc(x: number, y: number, r: number, a0: number, a1: number, color: string, size = 2) {
+    const ctx = this.ctx;
+    ctx.fillStyle = color;
+    const n = Math.max(8, Math.floor((Math.abs(a1 - a0) * r) / (size + 0.6)));
+    for (let i = 0; i <= n; i++) {
+      const ang = a0 + ((a1 - a0) * i) / n;
+      ctx.fillRect(Math.round(x + Math.cos(ang) * r - size / 2), Math.round(y + Math.sin(ang) * r - size / 2), size, size);
+    }
+  }
+
+  /** Flat ground dome (Law's ROOM) drawn as an ellipse ring with a faint grid. */
+  private pixelDome(x: number, y: number, r: number, color: string) {
+    const ry = r * 0.42;
+    this.pixelArc(x, y, r, 0, TAU, color, 1);
+    this.pixelArc(x, y, r * 0.66, 0, TAU, color, 1);
+    for (let gx = -r; gx <= r; gx += 14) {
+      const lift = Math.sqrt(Math.max(0, 1 - (gx / r) ** 2)) * ry;
+      this.pixelLine(x + gx, y - lift, x + gx, y + lift, color, 1, 4);
+    }
+  }
+
+  /** Jagged lightning streak between two points. */
+  private bolt(x1: number, y1: number, x2: number, y2: number, color: string) {
+    const n = 8;
+    let px = x1;
+    let py = y1;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      const nx = x1 + (x2 - x1) * t + (i < n ? rand(-9, 9) : 0);
+      const ny = y1 + (y2 - y1) * t + (i < n ? rand(-9, 9) : 0);
+      this.pixelLine(px, py, nx, ny, color, 2, 1);
+      this.pixelLine(px, py, nx, ny, "#ffffff", 1, 1);
+      px = nx;
+      py = ny;
+    }
+  }
+
+  private drawRivalTelegraphs() {
+    const ctx = this.ctx;
+    for (const w of this.warnings) {
+      const pulse = 0.35 + 0.45 * (1 - w.life / w.max) + 0.15 * Math.sin(this.time * 22);
+      ctx.globalAlpha = Math.min(0.95, pulse);
+      const len = 330;
+      switch (w.kind) {
+        case "line":
+          this.pixelLine(w.x, w.y, w.x + Math.cos(w.a) * len, w.y + Math.sin(w.a) * len, w.color, 1, 5);
+          break;
+        case "cone":
+          for (let i = -2; i <= 2; i++) {
+            const ang = w.a + i * 0.22;
+            this.pixelLine(w.x, w.y, w.x + Math.cos(ang) * len * 0.6, w.y + Math.sin(ang) * len * 0.6, w.color, 1, 6);
+          }
+          break;
+        case "arc":
+          this.pixelArc(w.x, w.y, w.r, w.a - 1.1, w.a + 1.1, w.color, 2);
+          break;
+        case "ring":
+          this.pixelCircle(w.x, w.y, w.r, w.color, 1);
+          break;
+        case "dome":
+          this.pixelDome(w.x, w.y, w.r, w.color);
+          break;
+        case "zone":
+          this.pixelCircle(w.x, w.y, w.r, w.color, 1);
+          this.pixelCircle(w.x, w.y, w.r * 0.55, w.color, 1);
+          break;
+        case "vortex":
+          for (let i = 0; i < 3; i++) this.pixelArc(w.x, w.y, w.r - i * 8, this.time * 3 + i, this.time * 3 + i + 5, w.color, 1);
+          break;
+        case "fist":
+          this.pixelCircle(w.x, w.y, w.r, w.color, 2);
+          this.pixelCircle(w.x, w.y, w.r * 0.6, "#ffffff", 1);
+          break;
+        case "palm":
+          this.pixelCircle(w.x + Math.cos(w.a) * 12, w.y + Math.sin(w.a) * 12, w.r, w.color, 1);
+          break;
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  private drawRivalFx() {
+    const ctx = this.ctx;
+    // Stretching limbs: extend out, then snap back.
+    for (const l of this.limbs) {
+      const t = l.life / l.max;
+      const reach = t > 0.5 ? (1 - t) * 2 : t * 2;
+      const x2 = l.x1 + (l.x2 - l.x1) * reach;
+      const y2 = l.y1 + (l.y2 - l.y1) * reach;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.5;
+      this.pixelCapsule(l.x1, l.y1, x2, y2, l.r + 1, l.color);
+      ctx.globalAlpha = 1;
+      this.pixelCapsule(l.x1, l.y1, x2, y2, Math.max(1, l.r - 2), "#ffffff");
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = l.color;
+      ctx.fillRect(Math.round(x2 - 3), Math.round(y2 - 3), 7, 7);
+    }
+    for (const d of this.domes) {
+      const fade = Math.min(1, d.life / 1.2);
+      ctx.globalAlpha = 0.4 * fade;
+      this.pixelDome(d.x, d.y, d.r, "#22d3ee");
+      ctx.globalAlpha = 0.14 * fade;
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillRect(Math.round(d.x - d.r), Math.round(d.y - d.r * 0.42), Math.round(d.r * 2), Math.round(d.r * 0.84));
+      ctx.globalAlpha = 1;
+    }
+    for (const v of this.vortexes) {
+      const fade = Math.min(1, v.life / 0.6);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.5 * fade;
+      for (let i = 0; i < 3; i++) this.pixelArc(v.x, v.y, v.r - i * 9, this.time * 4 + i * 2, this.time * 4 + i * 2 + 4.4, "#c026ff", 2);
+      ctx.globalAlpha = 0.85 * fade;
+      ctx.fillStyle = "#1b0d33";
+      ctx.fillRect(Math.round(v.x - 8), Math.round(v.y - 8), 17, 17);
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(Math.round(v.x - 5), Math.round(v.y - 5), 11, 11);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+    for (const o of this.orbs) {
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.35 + 0.15 * Math.sin(this.time * 12);
+      this.pixelCircle(o.x, o.y, 13, "#3a3f4f", 2);
+      ctx.globalAlpha = 0.8;
+      ctx.fillStyle = "#1b1f2e";
+      ctx.fillRect(Math.round(o.x - 7), Math.round(o.y - 7), 15, 15);
+      ctx.fillStyle = "#7dfcff";
+      ctx.fillRect(Math.round(o.x - 2), Math.round(o.y - 2), 5, 5);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+    for (const pl of this.pillars) {
+      const t = pl.life / pl.max;
+      const w = Math.round(9 + Math.sin(this.time * 40) * 2);
+      const top = A.y - 6;
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.3 * t;
+      ctx.fillStyle = "#7dfcff";
+      ctx.fillRect(Math.round(pl.x - w), top, w * 2, Math.round(pl.y - top));
+      ctx.globalAlpha = 0.8 * t;
+      ctx.fillStyle = "#00e5ff";
+      ctx.fillRect(Math.round(pl.x - w / 2), top, w, Math.round(pl.y - top));
+      ctx.globalAlpha = t;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(Math.round(pl.x - 2), top, 4, Math.round(pl.y - top));
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+    for (const c of this.cracks) {
+      const t = c.life / c.max;
+      ctx.globalAlpha = Math.min(1, t * 1.6);
+      for (const line of c.segs) {
+        for (let i = 1; i < line.length; i++) {
+          this.pixelLine(line[i - 1][0], line[i - 1][1], line[i][0], line[i][1], "#ffffff", 2, 1);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+    for (const st of this.streaks) {
+      ctx.globalAlpha = Math.min(0.75, st.life / st.max + 0.25);
+      this.pixelLine(st.x, st.y, st.x + Math.cos(st.a) * 26, st.y + Math.sin(st.a) * 26, st.color, 3, 2);
+      ctx.globalAlpha = 1;
+    }
+    for (const sh of this.shocks) {
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = Math.max(0, sh.life / sh.dur);
+      this.pixelCircle(sh.x, sh.y, sh.r, "#ffffff", 2);
+      this.pixelCircle(sh.x, sh.y, Math.max(1, sh.r - 6), "#c026ff", 2);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  /** Rival-only details: aura props, phase-2 tells and the floating HP bar. */
+  private drawRivalExtras(e: Enemy) {
+    const ctx = this.ctx;
+    const r = e.rival!;
+    const x = Math.round(e.x);
+    const y = Math.round(e.y);
+    const two = e.phase >= 2;
+    if (r.id === "enel") {
+      // Four Tomoe drums fanned out behind his back, above and to the sides.
+      for (let i = 0; i < 4; i++) {
+        const ang = -Math.PI * 0.78 + (i - 1.5) * 0.32;
+        const dx = x + Math.cos(ang) * 13;
+        const dy = y + Math.sin(ang) * 13;
+        ctx.fillStyle = "#8a6b1a";
+        ctx.fillRect(Math.round(dx - 4), Math.round(dy - 4), 9, 9);
+        ctx.fillStyle = "#c9a227";
+        ctx.fillRect(Math.round(dx - 4), Math.round(dy - 4), 9, 1);
+        ctx.fillStyle = "#f2d24d";
+        ctx.fillRect(Math.round(dx - 3), Math.round(dy - 2), 7, 5);
+        ctx.fillStyle = "#7dfcff";
+        ctx.fillRect(Math.round(dx - 1), Math.round(dy - 1), 3, 3);
+      }
+    }
+    if (r.id === "law") {
+      const flip = Math.cos(e.facing) < 0 ? -1 : 1;
+      this.pixelLine(x - 2 * flip, y - 12, x + 13 * flip, y + 2, "#dfe6f0", 2, 1);
+      ctx.fillStyle = "#c9a227";
+      ctx.fillRect(Math.round(x - 3 * flip), Math.round(y - 13), 3, 3);
+    }
+    if (r.id === "teach") {
+      for (let i = 0; i < 4; i++) {
+        const ang = (i / 4) * TAU + this.time * 1.6;
+        const dx = x + Math.cos(ang) * (e.r + 7 + Math.sin(this.time * 3 + i) * 2);
+        const dy = y + Math.sin(ang) * (e.r + 5);
+        ctx.fillStyle = i % 2 ? "#4a1d9e" : "#2a2333";
+        ctx.fillRect(Math.round(dx - 2), Math.round(dy - 2), 5, 5);
+      }
+    }
+    if (r.id === "luffy" && two) {
+      for (let i = 0; i < 2; i++) {
+        if (Math.random() < 0.6) {
+          const sx = x + rand(-9, 9);
+          this.addP(sx, y - 8, rand(-6, 6), rand(-40, -18), 0.5, "#ffffff", 3, 1);
+        }
+      }
+    }
+    if (r.id === "sanji") {
+      if (Math.random() < 0.25) this.addP(x + 4, y - 10, rand(-4, 4), rand(-16, -6), 0.7, "#9aa4b8", 1, 1);
+      if (two) {
+        const bob = Math.sin(this.time * 6) > 0 ? -1 : 0;
+        ctx.fillStyle = "#ff3355";
+        ctx.fillRect(x - 5, y - 16 + bob, 3, 3);
+        ctx.fillRect(x + 2, y - 16 + bob, 3, 3);
+        ctx.fillRect(x - 2, y - 14 + bob, 4, 2);
+        this.pixelLine(x, y + e.r, x + Math.cos(Math.PI / 2) * 4, y + e.r + 10, "#ff7a2f", 3, 1);
+      }
+    }
+    if (e.beamT > 0) {
+      ctx.globalCompositeOperation = "lighter";
+      for (let i = 0; i < 3; i++) {
+        this.pixelArc(x, y, 14 + i * 5, this.time * 9 + i * 2, this.time * 9 + i * 2 + 4.6, i === 0 ? "#ffffff" : "#7dffcf", 2);
+      }
+      ctx.globalCompositeOperation = "source-over";
+    }
+    // Compact floating HP bar with a thin border, wider than the plain enemy bar.
+    const w = 30;
+    ctx.fillStyle = "#0a0b10";
+    ctx.fillRect(x - w / 2 - 1, y - e.r - 11, w + 2, 5);
+    ctx.fillStyle = two ? "#ffcc33" : r.color;
+    ctx.fillRect(x - w / 2, y - e.r - 10, Math.ceil(w * Math.max(0, e.hp / e.maxHp)), 3);
+    if (e.shieldHp > 0.5) {
+      ctx.fillStyle = "#4dff88";
+      ctx.fillRect(x - w / 2, y - e.r - 12, Math.ceil(w * Math.min(1, e.shieldHp / (e.maxHp * 0.3 + 2))), 1);
+    }
+  }
+
+  private drawBubbles() {
+    for (const b of this.bubbles) {
+      const text = b.text;
+      const w = measurePixelText(text, 7) + 10;
+      const bx = clamp(Math.round(b.e.x - w / 2), A.x + 2, AR - w - 2);
+      const by = Math.round(b.e.y + b.dy - 8);
+      const alpha = Math.min(1, b.life / 0.3);
+      this.ctx.globalAlpha = alpha;
+      this.ctx.fillStyle = "#0a0c14";
+      this.ctx.fillRect(bx - 1, by - 1, w + 2, 16);
+      this.ctx.fillStyle = b.color;
+      this.ctx.fillRect(bx, by, w, 14);
+      this.ctx.fillStyle = "#f4f7ff";
+      this.ctx.fillRect(bx + 1, by + 1, w - 2, 12);
+      this.ctx.fillStyle = b.color;
+      this.ctx.fillRect(Math.round(b.e.x) - 1, by + 14, 3, 3);
+      drawPixelText(this.ctx, text, bx + 5, by + 4, "#10131c", 7);
+      this.ctx.globalAlpha = 1;
+    }
   }
 
   private drawBanner() {

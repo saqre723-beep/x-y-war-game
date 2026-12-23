@@ -138,6 +138,18 @@ export const WEAPONS: WeaponDef[] = [
     color: "#ff5a36", glow: "#ffe2b0", rate: 1.3, damage: 18, ammo: 9, heat: 0,
     recoil: 1, shake: 1, dk: "explosive", speed: 0,
   },
+  {
+    id: "kiblast", slot: 21, name: "Ki Blast", rarity: "epic", tag: "ALTERNATING",
+    desc: "Fast golden energy orbs fired in quick alternating bursts.",
+    color: "#ffd34d", glow: "#fff6c4", rate: 0.14, damage: 3.2, ammo: 0, heat: 0,
+    recoil: 0.8, shake: 0.2, dk: "plasma", speed: 310,
+  },
+  {
+    id: "barrage", slot: 22, name: "Ki Barrage", rarity: "epic", tag: "TIGHT VOLLEY",
+    desc: "A rapid, tight volley of glowing yellow plasma bolts.",
+    color: "#ffe14a", glow: "#fff1c9", rate: 0.085, damage: 1.45, ammo: 0, heat: 0,
+    recoil: 1.2, shake: 0.3, dk: "plasma", speed: 330,
+  },
 ];
 
 export const WEAPON_BY_ID = Object.fromEntries(
@@ -208,6 +220,24 @@ export const CHARACTER_LIST: CharacterDef[] = [
     ability: "BLINK STRIKE", abilityDesc: "Teleports to an enemy and cuts everything around it.",
     hp: 80, shield: 10, speed: 84, crit: 0.15, cooldown: 6,
     palette: { m: "#ff4a5a", d: "#3a3f52", a: "#ffd6da", v: "#ffffff", y: "#ffffff" },
+  },
+  {
+    id: "goku", name: "GOKU", role: "ENERGY STRIKER",
+    perk: "Fighting Spirit: kills build momentum stacks (+attack speed & damage). Below 35% HP, a golden aura grants +20% damage and +15% fire rate.",
+    perkIcon: "firerate",
+    ability: "KAMEHAMEHA", abilityDesc: "Charges for 0.4s, then fires a piercing cyan beam you can sweep for 1.4s.",
+    hp: 105, shield: 20, speed: 85, crit: 0.06, cooldown: 12,
+    palette: { m: "#ff7a1a", d: "#173a8f", a: "#ffe6c4", v: "#111111", y: "#ffe14a" },
+    signature: "kiblast",
+  },
+  {
+    id: "vegeta", name: "VEGETA", role: "ROYAL PRINCE",
+    perk: "Royal Pride: +25% damage against elites, armored foes and bosses. Below 40% HP, a power surge gives extra fire rate.",
+    perkIcon: "crit",
+    ability: "GALICK GUN", abilityDesc: "Charges for 0.45s, then unleashes a wide violet beam for 1.3s with a heavy impact blast.",
+    hp: 115, shield: 35, speed: 78, crit: 0.2, cooldown: 13,
+    palette: { m: "#263b8f", d: "#0f1830", a: "#ffe6c4", v: "#111111", y: "#e8c74a" },
+    signature: "barrage",
   },
 ];
 

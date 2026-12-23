@@ -1,7 +1,7 @@
 {
   "name": "X Y War",
   "short_name": "X Y War",
-  "description": "Retro pixel-art arena shooter with 6 stages, 20 wild weapons, 8 heroes and boss fights.",
+  "description": "Retro pixel-art arena shooter with 6 stages, 22 wild weapons, 10 heroes and boss fights.",
   "lang": "en",
   "start_url": "./index.html",
   "scope": "./",

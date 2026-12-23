@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { CHARACTERS, WEAPON_BY_ID } from "../game/data";
+import { CHARACTER_LIST, CHARACTERS, WEAPON_BY_ID } from "../game/data";
 import { nextStage, STAGE_BY_ID, STAGES } from "../game/stages";
 import type { CharacterId, StageId, WeaponId } from "../game/types";
 
@@ -14,6 +14,8 @@ export interface Settings {
   lowFx: boolean;
   showFps: boolean;
   unlockAll: boolean;
+  /** One Piece-inspired stage challengers. */
+  rivals: boolean;
 }
 
 export interface Save {
@@ -85,6 +87,7 @@ function load(): Save {
       lowFx: bool(settings.lowFx, false),
       showFps: bool(settings.showFps, false),
       unlockAll: bool(settings.unlockAll, false),
+      rivals: bool(settings.rivals, true),
     },
   };
 }
@@ -121,7 +124,7 @@ export function isStageOpen(state: Save, id: StageId) {
 }
 
 export const isWeaponOpen = (state: Save, id: WeaponId) =>
-  id === "pistol" || state.settings.unlockAll || state.found.includes(id);
+  id === "pistol" || CHARACTER_LIST.some((hero) => hero.signature === id) || state.settings.unlockAll || state.found.includes(id);
 
 export function recordRun(stage: StageId, score: number, won: boolean) {
   const newBest = score > (save.best[stage] ?? 0);
