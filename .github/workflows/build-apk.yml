@@ -48,6 +48,80 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          - name: Apply custom app icon
+        if: hashFiles('icon.png') != ''
+        run: |
+          python3 -m venv /tmp/iconenv
+          /tmp/iconenv/bin/pip install --quiet pillow
+          /tmp/iconenv/bin/python - <<'EOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          src = Image.open("icon.png").convert("RGBA")
+          w, h = src.size
+          side = min(w, h)
+          left, top = (w - side) // 2, (h - side) // 2
+          src = src.crop((left, top, left + side, top + side))
+
+          bg_px = src.getpixel((0, 0))
+          bg_rgb = bg_px[:3] if bg_px[3] > 20 else (13, 11, 26)
+          bg_hex = f"#{bg_rgb[0]:02x}{bg_rgb[1]:02x}{bg_rgb[2]:02x}"
+
+          res_dir = "android/app/src/main/res"
+          densities = {
+              "mdpi": (48, 108),
+              "hdpi": (72, 162),
+              "xhdpi": (96, 216),
+              "xxhdpi": (144, 324),
+              "xxxhdpi": (192, 432),
+          }
+
+          for dpi, (legacy_sz, fg_sz) in densities.items():
+              out_dir = os.path.join(res_dir, f"mipmap-{dpi}")
+              os.makedirs(out_dir, exist_ok=True)
+
+              sq_bg = Image.new("RGBA", (legacy_sz, legacy_sz), (*bg_rgb, 255))
+              sq_fg = src.resize((legacy_sz, legacy_sz), Image.Resampling.LANCZOS)
+              sq = Image.alpha_composite(sq_bg, sq_fg)
+              sq.convert("RGB").save(os.path.join(out_dir, "ic_launcher.png"))
+
+              mask = Image.new("L", (legacy_sz, legacy_sz), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, legacy_sz - 1, legacy_sz - 1), fill=255)
+              rnd = Image.new("RGBA", (legacy_sz, legacy_sz), (0, 0, 0, 0))
+              rnd.paste(sq, (0, 0), mask)
+              rnd.save(os.path.join(out_dir, "ic_launcher_round.png"))
+
+              inner = int(fg_sz * 0.70)
+              fg_canvas = Image.new("RGBA", (fg_sz, fg_sz), (0, 0, 0, 0))
+              fg_icon = src.resize((inner, inner), Image.Resampling.LANCZOS)
+              offset = (fg_sz - inner) // 2
+              fg_canvas.paste(fg_icon, (offset, offset), fg_icon)
+              fg_canvas.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
+
+          values_dir = os.path.join(res_dir, "values")
+          os.makedirs(values_dir, exist_ok=True)
+          with open(os.path.join(values_dir, "custom_icon_bg.xml"), "w") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<resources>\n'
+                  f'    <color name="custom_icon_bg">{bg_hex}</color>\n'
+                  '</resources>\n'
+              )
+
+          anydpi_dir = os.path.join(res_dir, "mipmap-anydpi-v26")
+          os.makedirs(anydpi_dir, exist_ok=True)
+          adaptive_xml = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/custom_icon_bg"/>\n'
+              '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+              '</adaptive-icon>\n'
+          )
+          with open(os.path.join(anydpi_dir, "ic_launcher.xml"), "w") as f:
+              f.write(adaptive_xml)
+          with open(os.path.join(anydpi_dir, "ic_launcher_round.xml"), "w") as f:
+              f.write(adaptive_xml)
+          EOF
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
