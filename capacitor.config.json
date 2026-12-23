@@ -2,13 +2,12 @@
   "appId": "com.xywar.game",
   "appName": "X Y War",
   "webDir": "dist",
-  "bundledWebRuntime": false,
-  "android": {
-    "allowMixedContent": false,
-    "captureInput": true,
-    "webContentsDebuggingEnabled": false
-  },
-  "server": {
-    "androidScheme": "https"
+  "backgroundColor": "#05060b",
+  "plugins": {
+    "SystemBars": {
+      "hidden": true,
+      "style": "DARK",
+      "initialViewportFitValueHint": "cover"
+    }
   }
 }

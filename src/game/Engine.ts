@@ -1,28 +1,26 @@
-import { Music, Sfx, type SfxName } from "./audio";
-import { CHARACTERS, H, RARITY, STAGES, STAGE_BY_ID, UPGRADES, W, WAVES_PER_STAGE, WEAPONS, WEAPON_BY_ID } from "./data";
+import { getSave, isWeaponOpen, recordFound, recordRun, updateSave, type Settings } from "../lib/save";
+import { Sfx, type SfxName } from "./audio";
+import { FRAME, paintDeep, paintFloor, paintVignette } from "./backdrop";
+import { CHARACTERS, H, RARITY, UPGRADES, W, WEAPONS, WEAPON_BY_ID } from "./data";
+import { drawPixelText, measurePixelText } from "./pixelFont";
 import {
   characterSprite,
   crateSprite,
   enemySprite,
-  hazardSprite,
-  iconSprite,
   pickupSprite,
-  turretSprite,
   weaponMeta,
   weaponSprite,
 } from "./sprites";
+import { STAGE_BY_ID } from "./stages";
 import type {
   CharacterId,
   DamageKind,
   EnemyKind,
   GameSnapshot,
   GameStatus,
-  Hazard,
-  HazardKind,
   Rarity,
   StageDef,
   StageId,
-  Turret,
   UpgradeChoice,
   UpgradeId,
   WeaponDef,
@@ -36,63 +34,39 @@ import type {
 const A = { x: 6, y: 30, w: 468, h: 212 };
 const AR = A.x + A.w;
 const AB = A.y + A.h;
-const BTN: Record<"mute" | "pause" | "full", { x: number; y: number }> = {
-  mute: { x: 426, y: 7 },
-  pause: { x: 443, y: 7 },
-  full: { x: 460, y: 7 },
-};
-const BTN_SIZE = 14;
 const BLOCKABLE = new Set<DamageKind>(["basic", "cryo", "fire", "saw"]);
-const FONT = 'ui-monospace, "Courier New", monospace';
+const MELEE = new Set<EnemyKind>(["grunt", "runner", "splitter", "mini"]);
+/** How far the aim stick must be pushed before it steers the shot. */
+const AIM_DEADZONE = 0.28;
+/** A resting thumb waits this long before auto-firing, so a push to aim never wastes a shot. */
+const AUTO_FIRE_DELAY = 0.14;
+const AUTO_AIM_RANGE = 230;
+/** With auto-fire off, the aim stick only shoots when pushed this close to its edge. */
+const EDGE_FIRE = 0.82;
+const BARRIER_RADIUS = 22;
+const BLAST_COLORS = {
+  fire: ["#ffd34d", "#ff7a2f", "#ff3b2f", "#fff1a8"],
+  void: ["#a35cff", "#f0d9ff", "#4a1d9e", "#ffffff"],
+  nova: ["#ff6ad5", "#ffe14a", "#8a1f66", "#ffffff"],
+};
+const EXPLOSIVE = new Set<ShotKind>(["rocket", "orb", "grenade", "missile"]);
+/** Transposes the soundtrack, indexed by stage number (0 is Endless). */
+const STAGE_KEYS = [0, 0, -2, 3, -4, 1, -5];
+/** Result and upgrade screens ignore input briefly, so a thumb still on the controls can't pick for you. */
+const SCREEN_GUARD_MS = 400;
+/** Seconds between calling a meteor and its impact. */
+const METEOR_FALL = 0.55;
 const TAU = Math.PI * 2;
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const pick = <T,>(list: T[]) => list[Math.floor(Math.random() * list.length)];
-/** Converts "#rrggbb" to an rgba() string with the given alpha. */
-function hexAlpha(hex: string, alpha: number) {
-  const h = hex.replace("#", "");
-  const r = parseInt(h.slice(0, 2), 16);
-  const g = parseInt(h.slice(2, 4), 16);
-  const b = parseInt(h.slice(4, 6), 16);
-  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha))})`;
-}
-
-/** Per-archetype hazard tuning: size, toughness and lifetime. */
-const HAZARD_SPEC: Record<
-  HazardKind,
-  { r: number; hp: number; life: number; solid: boolean }
-> = {
-  barrel: { r: 6, hp: 2, life: 0, solid: false },
-  icepillar: { r: 7, hp: 5, life: 0, solid: true },
-  icicle: { r: 4, hp: 1, life: 0, solid: false },
-  vent: { r: 9, hp: 99, life: 0, solid: false },
-  toxic: { r: 13, hp: 99, life: 0, solid: false },
-  glass: { r: 7, hp: 3, life: 0, solid: true },
-  gust: { r: 1, hp: 0, life: 0, solid: false },
-  well: { r: 1, hp: 0, life: 0, solid: false },
-};
 function angDiff(a: number, b: number) {
   let d = a - b;
   while (d > Math.PI) d -= TAU;
   while (d < -Math.PI) d += TAU;
   return d;
 }
-function readStore(key: string) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function writeStore(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* storage unavailable */
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* Entity types                                                        */
 /* ------------------------------------------------------------------ */
@@ -105,7 +79,7 @@ interface Player {
   dashT: number; dashX: number; dashY: number;
   overdrive: number; phase: number; nextCrit: boolean;
   shieldDelay: number; kick: number; moving: boolean; walk: number;
-  faceX: number; faceY: number; ghostT: number;
+  faceX: number; faceY: number; ghostT: number; barrier: number;
 }
 
 interface Stats {
@@ -121,7 +95,7 @@ interface Enemy {
   elite: boolean; age: number; spawnT: number; flash: number;
   atkCd: number; tele: number; teleMax: number; teleKind: string; aimA: number;
   facing: number; slow: number; freeze: number; chill: number;
-  burn: number; burnDps: number; dotAcc: number; dotT: number;
+  burn: number; burnDps: number; poison: number; poisonDps: number; dotAcc: number; dotT: number;
   kx: number; ky: number; strafe: number; fuse: number; dist: number;
   phase: number; summonCd: number; beamA: number; beamT: number; beamDir: number;
   spiralN: number; spiralT: number; spiralA: number; pattern: number;
@@ -129,29 +103,13 @@ interface Enemy {
   links: Enemy[]; dead: boolean;
 }
 
-type ShotKind =
-  | "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket"
-  | "orb" | "reflect" | "drone"
-  | "disc"    // boomerang: flies out, then curves home
-  | "grenade" // cluster mortar shell
-  | "mini"    // cluster bomblet that bounces
-  | "mirror"  // ricocheting laser
-  | "blob"    // acid glob that leaves a puddle
-  | "arrow"   // singularity bow bolt
-  | "star"    // homing star-shard
-  | "hammer"; // gravity hammer shockwave wavefront
+type ShotKind = "bullet" | "pellet" | "plasma" | "shard" | "flame" | "saw" | "rocket" | "orb" | "reflect" | "drone" | "slug" | "grenade" | "needle" | "missile";
 
 interface Shot {
   kind: ShotKind; x: number; y: number; vx: number; vy: number; r: number;
   life: number; max: number; dmg: number; dk: DamageKind; pierce: number; bounces: number;
   hit: Map<number, number>; crit: boolean; critMul: number; knock: number; color: string;
   spin: number; dead: boolean;
-  /** Boomerang phase: 1 = outbound, -1 = returning to the player. */
-  phase?: number;
-  /** travelled distance, used by boomerang + homing shots. */
-  dist?: number;
-  /** charge time for bow-type shots. */
-  charge?: number;
 }
 
 interface EShot { x: number; y: number; vx: number; vy: number; r: number; life: number; dmg: number; color: string; dead: boolean }
@@ -167,6 +125,7 @@ type Effect =
 interface Pickup { kind: "health" | "shield" | "ammo" | "weapon"; weapon?: WeaponId; x: number; y: number; vx: number; vy: number; age: number; life: number; dead: boolean }
 interface Crate { id: number; x: number; y: number; r: number; hp: number; flash: number; dead: boolean }
 interface Hole { x: number; y: number; life: number; max: number; dmg: number; tick: number; crit: boolean; critMul: number }
+interface Meteor { x: number; y: number; t: number; dmg: number; crit: boolean; critMul: number }
 interface Ghost { x: number; y: number; life: number; flip: boolean }
 interface Drone { x: number; y: number; t: number; cd: number; ang: number }
 interface Banner { text: string; sub: string; color: string; t: number; max: number }
@@ -176,6 +135,8 @@ interface Mote { x: number; y: number; s: number; v: number }
 export interface EngineCallbacks {
   onSnapshot: (s: GameSnapshot) => void;
   onFullscreen: () => void;
+  /** Asks for a short buzz on phones, in milliseconds. */
+  onHaptic: (ms: number) => void;
 }
 
 const ENEMY_BASE: Record<EnemyKind, { hp: number; speed: number; r: number; dmg: number; points: number }> = {
@@ -200,13 +161,25 @@ const baseLevels = () => Object.fromEntries(UPGRADES.map((u) => [u.id, 0])) as R
 
 export class Engine {
   private readonly canvas: HTMLCanvasElement;
+  /** Element the canvas fills. Its padding (HUD, safe areas) is kept clear of the arena. */
+  private readonly host: HTMLElement;
+  private readonly screen: CanvasRenderingContext2D;
+  /** The scene is drawn here at pixel-art size, then enlarged onto the screen in one step. */
+  private readonly world = document.createElement("canvas");
   private readonly ctx: CanvasRenderingContext2D;
+  private readonly observer: ResizeObserver;
+  /** World size in art pixels, where the arena's origin sits in it, and screen pixels per art pixel. */
+  private view = { w: W, h: H, ox: 0, oy: 0, scale: 1 };
+  private stale = true;
+  private painted = "";
   private readonly cb: EngineCallbacks;
   private readonly sfx: Sfx;
-  private readonly music: Music;
 
   private status: GameStatus = "menu";
   private character: CharacterId;
+  private stage: StageDef;
+  private lowFx = false;
+  private autoFire = true;
   private player: Player;
   private stats: Stats = baseStats();
   private levels = baseLevels();
@@ -224,13 +197,13 @@ export class Engine {
   private pickups: Pickup[] = [];
   private crates: Crate[] = [];
   private holes: Hole[] = [];
+  private meteors: Meteor[] = [];
   private ghosts: Ghost[] = [];
   private drone: Drone | null = null;
   private choices: UpgradeChoice[] = [];
   private banner: Banner | null = null;
 
   private score = 0;
-  private best = Number(readStore("xywar-best") ?? 0) || 0;
   private wave = 1;
   private kills = 0;
   private streak = 0;
@@ -249,76 +222,61 @@ export class Engine {
   private clearTimer = -1;
   private fireCd = 0;
   private railCharge = -1;
+  /** Vulcan barrel speed, 0-1. */
+  private spin = 0;
   private smgSide = 1;
   private nextId = 1;
   private emitTimer = 0;
   private bossName = "OMEGA WARDEN";
-  private stage: StageId = "foundry";
-  private endless = false;
-  private hazards: Hazard[] = [];
-  private turrets: Turret[] = [];
-  private unlocked: StageId[] = ["foundry"];
-  private stageCleared = false;
-  /** Slow field from Nova's Time Field. */
-  private timeField = { x: 0, y: 0, r: 0, t: 0 };
-  /** Aegis Barrier Wall: vertical span that blocks enemy shots. */
-  private barrier = { x1: 0, x2: 0, y: 0, t: 0 };
-  private bioBurst = 0;
-  private orbital = { x: 0, y: 0, t: -1, phase: 0 };
-  private windPhase = 0;
-  private lightning = 0;
-  private floorSeed = 0;
 
   private keys = new Set<string>();
   private mouse = { x: W / 2, y: H / 2, down: false, active: false, moveAt: -99 };
   private touchMove = { x: 0, y: 0 };
-  private aimStick = { x: 0, y: -1, mag: 0, active: false };
-  private touchFire = false;
+  private touchAim = { x: 0, y: 0, held: false, pushed: false, tapped: false, since: 0, keepUntil: 0 };
   private touchActive = false;
-  /** Touch devices get a compact bottom HUD so thumbs never cover it. */
-  private touchHud = false;
-  private unlockOff: (() => void) | null = null;
+  private touchUi = false;
+  private screenAt = 0;
   private wheelAt = 0;
-  private pressedBtn: keyof typeof BTN | null = null;
 
   private raf = 0;
+  private fps = 60;
   private last = performance.now();
   private destroyed = false;
 
   private deepLayer!: HTMLCanvasElement;
   private floorLayer!: HTMLCanvasElement;
-  private vignette: HTMLCanvasElement;
+  private vignette!: HTMLCanvasElement;
   private lamps: Lamp[] = [];
   private motes: Mote[] = [];
-  private parallax: HTMLCanvasElement[] = [];
-  private stageKey: StageId | null = null;
 
-  constructor(canvas: HTMLCanvasElement, cb: EngineCallbacks) {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas 2D unavailable");
+  constructor(canvas: HTMLCanvasElement, host: HTMLElement, cb: EngineCallbacks) {
+    const screen = canvas.getContext("2d");
+    const ctx = this.world.getContext("2d");
+    if (!screen || !ctx) throw new Error("Canvas 2D unavailable");
     this.canvas = canvas;
+    this.host = host;
+    this.screen = screen;
     this.ctx = ctx;
     this.cb = cb;
-    canvas.width = W;
-    canvas.height = H;
-    ctx.imageSmoothingEnabled = false;
-    this.touchHud =
-      typeof window.matchMedia === "function" && window.matchMedia("(any-pointer: coarse)").matches;
 
-    this.sfx = new Sfx(readStore("xywar-sound") !== "off");
-    const savedChar = readStore("xywar-char") as CharacterId | null;
-    this.character = savedChar && CHARACTERS[savedChar] ? savedChar : "vector";
-    const savedStage = readStore("xywar-stage") as StageId | null;
-    if (savedStage && STAGE_BY_ID[savedStage]) this.stage = savedStage;
-    const savedUnlocked = readStore("xywar-unlocked");
-    if (savedUnlocked === "all") this.unlocked = STAGES.map((s) => s.id);
+    const save = getSave();
+    this.sfx = new Sfx(!save.muted);
+    this.sfx.setMix(save.settings);
+    this.lowFx = save.settings.lowFx;
+    this.character = save.hero;
+    this.stage = STAGE_BY_ID[save.stage];
     this.player = this.makePlayer();
     this.inv = this.makeInventory();
-    this.music = new Music(readStore("xywar-music") !== "off");
+    this.motes = Array.from({ length: 48 }, () => ({ x: rand(0, 1000), y: rand(0, 1000), s: rand(0.1, 0.25), v: rand(2, 6) }));
+    this.dress();
+    this.fit();
 
-    this.vignette = this.buildVignette();
-    this.buildStageLayers();
-
+    this.observer = new ResizeObserver(this.markStale);
+    this.observer.observe(host);
+    window.addEventListener("resize", this.markStale);
+    // Browser bars sliding in and out, pinch and on-screen keyboards move only the visual viewport.
+    window.visualViewport?.addEventListener("resize", this.markStale);
+    window.visualViewport?.addEventListener("scroll", this.markStale);
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("blur", this.onBlur);
@@ -330,35 +288,23 @@ export class Engine {
     canvas.addEventListener("wheel", this.onWheel, { passive: false });
     canvas.addEventListener("contextmenu", this.onContext);
 
-    // Mobile browsers only allow audio to start inside a user gesture, so
-    // unlock on the very first tap anywhere and block iOS pinch/zoom gestures.
-    let done = false;
-    const unlockOnce = () => {
-      if (done) return;
-      done = true;
-      this.sfx.unlock();
-      this.unlockOff?.();
-      this.unlockOff = null;
-    };
-    const opts = { capture: true, passive: true } as AddEventListenerOptions;
-    const stopGesture = (e: Event) => e.preventDefault();
-    document.addEventListener("pointerdown", unlockOnce, opts);
-    document.addEventListener("touchstart", unlockOnce, opts);
-    document.addEventListener("gesturestart", stopGesture);
-    this.unlockOff = () => {
-      document.removeEventListener("pointerdown", unlockOnce, opts);
-      document.removeEventListener("touchstart", unlockOnce, opts);
-      document.removeEventListener("gesturestart", stopGesture);
-    };
-
     this.emit();
     this.raf = requestAnimationFrame(this.loop);
   }
 
   /* ------------------------------ Public API ------------------------------ */
 
-  /** Clears every battle system so restarts and stage swaps start from zero. */
-  private resetBattle() {
+  start = (id: StageId = this.stage.id) => {
+    const finished = this.status === "gameover" || this.status === "victory";
+    if (finished && performance.now() - this.screenAt < SCREEN_GUARD_MS) return;
+    this.sfx.unlock();
+    this.showStage(id);
+    updateSave({ stage: id });
+    this.stats = baseStats();
+    this.levels = baseLevels();
+    this.player = this.makePlayer();
+    this.inv = this.makeInventory();
+    this.current = this.starter();
     this.enemies = [];
     this.queue = [];
     this.shots = [];
@@ -370,18 +316,11 @@ export class Engine {
     this.pickups = [];
     this.crates = [];
     this.holes = [];
+    this.meteors = [];
     this.ghosts = [];
-    this.hazards = [];
-    this.turrets = [];
     this.drone = null;
     this.choices = [];
     this.banner = null;
-    this.timeField = { x: 0, y: 0, r: 0, t: 0 };
-    this.barrier = { x1: 0, x2: 0, y: 0, t: 0 };
-    this.orbital = { x: 0, y: 0, t: -1, phase: 0 };
-    this.bioBurst = 0;
-    this.lightning = 0;
-    this.windPhase = 0;
     this.score = 0;
     this.wave = 1;
     this.kills = 0;
@@ -389,100 +328,53 @@ export class Engine {
     this.comboTimer = 0;
     this.maxCombo = 0;
     this.newBest = false;
-    this.stageCleared = false;
     this.elapsed = 0;
     this.shake = 0;
     this.hitstop = 0;
     this.hurtFlash = 0;
     this.fireCd = 0;
     this.railCharge = -1;
-    this.stats = baseStats();
-    this.levels = baseLevels();
-    this.player = this.makePlayer();
-    this.inv = this.makeInventory();
-    this.current = "pistol";
+    this.spin = 0;
     this.clearInputs();
-    this.buildStageLayers();
-    this.spawnStageHazards();
-  }
-
-  /** Campaign start: five waves then the stage boss. */
-  start = () => {
-    this.sfx.unlock();
-    this.endless = false;
-    this.resetBattle();
     this.setupWave();
+    for (let i = 0; i < this.stage.supply; i++) {
+      this.dropPickup("weapon", W / 2 + (i - (this.stage.supply - 1) / 2) * 46, A.y + A.h / 2 - 34, this.rollWeapon(true));
+    }
     this.status = "playing";
     this.last = performance.now();
-    this.music.setStage(this.stage);
     this.sfx.play("upgrade");
-    this.emit();
-  };
-
-  /** Endless Mode: never-ending waves with a random boss every fifth. */
-  startEndless = () => {
-    this.sfx.unlock();
-    this.endless = true;
-    this.resetBattle();
-    this.setupWave();
-    this.status = "playing";
-    this.last = performance.now();
-    this.music.setStage(this.stage);
-    this.sfx.play("upgrade");
-    this.emit();
-  };
-
-  setStage = (id: StageId) => {
-    this.stage = id;
-    writeStore("xywar-stage", id);
-    // Layers rebuild whenever the menu is not mid-run.
-    if (this.status !== "playing" && this.status !== "upgrade") this.buildStageLayers();
-    this.sfx.play("select");
-    this.emit();
-  };
-
-  toggleEndless = () => {
-    this.endless = !this.endless;
-    this.sfx.play("select");
-    this.emit();
-  };
-
-  nextStage = () => {
-    if (this.endless) return;
-    const i = STAGES.findIndex((s) => s.id === this.stage);
-    const next = STAGES[(i + 1) % STAGES.length].id;
-    this.stage = next;
-    writeStore("xywar-stage", next);
-    this.resetBattle();
-    this.setupWave();
-    this.status = "playing";
-    this.last = performance.now();
-    this.music.setStage(next);
-    this.emit();
-  };
-
-  /** Dev/testing helper: expose every stage without playing through the campaign. */
-  unlockAllStages = (on: boolean) => {
-    this.unlocked = on ? STAGES.map((s) => s.id) : ["foundry"];
-    writeStore("xywar-unlocked", on ? "all" : "foundry");
-    this.sfx.play("select");
-    this.emit();
-  };
-
-  toggleMusic = () => {
-    this.music.toggle();
-    writeStore("xywar-music", this.music.on ? "on" : "off");
     this.emit();
   };
 
   setCharacter = (id: CharacterId) => {
     if (this.status === "playing" || this.status === "upgrade") return;
     this.character = id;
-    writeStore("xywar-char", id);
+    updateSave({ hero: id });
     if (this.status === "menu") this.player = this.makePlayer();
     this.sfx.play("select");
     this.emit();
   };
+
+  /** Dresses the arena for a stage. Also used by the stage menu as a live preview. */
+  showStage = (id: StageId) => {
+    if (this.stage.id === id) return;
+    this.stage = STAGE_BY_ID[id];
+    this.dress();
+  };
+
+  /** Applies the settings screen. Safe to call at any time, also mid-run. */
+  configure = (settings: Settings) => {
+    this.sfx.setMix(settings);
+    if (settings.lowFx === this.lowFx) return;
+    this.lowFx = settings.lowFx;
+    this.stale = true;
+  };
+
+  setAutoFire = (on: boolean) => {
+    this.autoFire = on;
+  };
+
+  click = () => this.sfx.play("select");
 
   togglePause = () => {
     if (this.status === "playing") {
@@ -496,6 +388,18 @@ export class Engine {
     this.emit();
   };
 
+  pause = () => {
+    if (this.status === "playing") this.togglePause();
+  };
+
+  /** Android Back closes the current layer. Returns false on the main menu, where the app should leave. */
+  back = () => {
+    if (this.status === "menu") return false;
+    if (this.status === "gameover" || this.status === "victory") this.quitToMenu();
+    else this.togglePause();
+    return true;
+  };
+
   quitToMenu = () => {
     this.status = "menu";
     this.enemies = [];
@@ -504,6 +408,7 @@ export class Engine {
     this.pickups = [];
     this.crates = [];
     this.holes = [];
+    this.meteors = [];
     this.effects = [];
     this.particles = [];
     this.texts = [];
@@ -518,13 +423,13 @@ export class Engine {
 
   toggleSound = () => {
     this.sfx.setEnabled(!this.sfx.enabled);
-    writeStore("xywar-sound", this.sfx.enabled ? "on" : "off");
+    updateSave({ muted: !this.sfx.enabled });
     this.sfx.play("select");
     this.emit();
   };
 
   chooseUpgrade = (index: number) => {
-    if (this.status !== "upgrade") return;
+    if (this.status !== "upgrade" || performance.now() - this.screenAt < SCREEN_GUARD_MS) return;
     const choice = this.choices[index];
     if (!choice) return;
     this.applyUpgrade(choice.id);
@@ -542,38 +447,47 @@ export class Engine {
     const s = len > 1 ? 1 / len : 1;
     this.touchMove.x = x * s;
     this.touchMove.y = y * s;
-    if (len > 0.05) {
-      this.touchActive = true;
-      this.touchHud = true;
-    }
-  };
-
-  /** Right stick: sets the aim direction and auto-fires while pushed. */
-  setTouchAim = (x: number, y: number) => {
-    const len = Math.hypot(x, y);
-    this.aimStick.x = x;
-    this.aimStick.y = y;
-    this.aimStick.mag = len;
-    this.aimStick.active = len > 0.02;
-    if (this.aimStick.active) {
-      this.touchActive = true;
-      this.touchHud = true;
-      this.sfx.unlock();
-    }
-  };
-
-  setTouchFire = (on: boolean) => {
-    this.touchFire = on;
     this.touchActive = true;
-    if (on) this.sfx.unlock();
+  };
+
+  /** Aim stick. Pushed: aim that way and shoot. Tapped or resting: shoot at the nearest enemy. */
+  setTouchAim = (x: number, y: number, held: boolean) => {
+    const aim = this.touchAim;
+    if (held && !aim.held) {
+      aim.since = this.elapsed;
+      aim.pushed = false;
+      aim.keepUntil = 0;
+    }
+    if (held && Math.hypot(x, y) > AIM_DEADZONE) aim.pushed = true;
+    if (!held && aim.held) {
+      // Hold the aim for a moment after release, so a charging railgun fires where it was pointed.
+      if (aim.pushed) aim.keepUntil = this.elapsed + 0.45;
+      else if (this.elapsed - aim.since < AUTO_FIRE_DELAY) aim.tapped = true;
+    }
+    aim.x = x;
+    aim.y = y;
+    aim.held = held;
+    this.touchActive = true;
+  };
+
+  /** On phones, text in the arena is a size larger and losing focus pauses the game. */
+  setTouchUi = (on: boolean) => {
+    this.touchUi = on;
   };
 
   triggerAbility = () => this.useAbility();
   cycleWeapon = (dir: number) => this.cycle(dir);
+  selectWeapon = (id: WeaponId) => {
+    if (this.status === "playing") this.switchWeapon(id);
+  };
 
   destroy = () => {
     this.destroyed = true;
     cancelAnimationFrame(this.raf);
+    this.observer.disconnect();
+    window.removeEventListener("resize", this.markStale);
+    window.visualViewport?.removeEventListener("resize", this.markStale);
+    window.visualViewport?.removeEventListener("scroll", this.markStale);
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onBlur);
@@ -584,10 +498,7 @@ export class Engine {
     this.canvas.removeEventListener("pointercancel", this.onPointerUp);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContext);
-    this.unlockOff?.();
-    this.unlockOff = null;
     this.sfx.close();
-    this.music.close();
   };
 
   /* ------------------------------ Setup ------------------------------ */
@@ -600,13 +511,23 @@ export class Engine {
       baseSpeed: c.speed, speed: c.speed, aim: -Math.PI / 2,
       invuln: 0, abilityCd: 0, abilityMax: c.cooldown,
       dashT: 0, dashX: 0, dashY: -1, overdrive: 0, phase: 0, nextCrit: false,
-      shieldDelay: 0, kick: 0, moving: false, walk: 0, faceX: 0, faceY: -1, ghostT: 0,
+      shieldDelay: 0, kick: 0, moving: false, walk: 0, faceX: 0, faceY: -1, ghostT: 0, barrier: 0,
     };
+  }
+
+  /** Weapon chosen in the arsenal, as long as it is still available. */
+  private starter() {
+    const save = getSave();
+    return isWeaponOpen(save, save.weapon) ? save.weapon : "pistol";
   }
 
   private makeInventory() {
     const inv = {} as Record<WeaponId, InvSlot>;
-    for (const w of WEAPONS) inv[w.id] = { owned: w.id === "pistol", ammo: 0, tier: 1, heat: 0, overheated: false };
+    const starter = this.starter();
+    for (const w of WEAPONS) {
+      const owned = w.id === "pistol" || w.id === starter;
+      inv[w.id] = { owned, ammo: owned ? w.ammo : 0, tier: 1, heat: 0, overheated: false };
+    }
     return inv;
   }
 
@@ -616,20 +537,25 @@ export class Engine {
     return Math.round(w.ammo * this.stats.ammo * (1 + 0.25 * (this.inv[id].tier - 1)));
   }
 
+  /** Difficulty. Stages start further along the scale that Endless climbs one wave at a time. */
+  private get level() {
+    return this.stage.level + this.wave;
+  }
+
+  private get bossWave() {
+    return this.stage.waves ? this.wave === this.stage.waves : this.wave % 5 === 0;
+  }
+
   private setupWave() {
-    const boss = !this.endless && this.wave === WAVES_PER_STAGE
-      ? true
-      : this.wave % WAVES_PER_STAGE === 0;
-    this.toSpawn = boss ? 3 + Math.floor(this.wave / 2) : Math.round(7 + this.wave * 2.3);
+    const boss = this.bossWave;
+    this.toSpawn = boss ? 3 + Math.floor(this.level / 2) : Math.round(7 + this.level * 2.3);
     this.spawned = 0;
     this.spawnTimer = 1.3;
     this.bossPending = boss ? 2.6 : -1;
     this.clearTimer = -1;
     this.eShots = [];
     if (boss) {
-      this.bossName = this.endless
-        ? pick(["OMEGA WARDEN", "IRON HYDRA", "NULL TITAN", "CRIMSON ENGINE", STAGE_BY_ID[this.stage].bossName])
-        : STAGE_BY_ID[this.stage].bossName;
+      this.bossName = this.stage.boss || pick(["OMEGA WARDEN", "IRON HYDRA", "NULL TITAN", "CRIMSON ENGINE"]);
       this.setBanner("BOSS INCOMING", `WAVE ${this.wave} // ${this.bossName}`, "#ff3355", 2.8);
       this.sfx.play("alarm");
     } else {
@@ -641,9 +567,11 @@ export class Engine {
         "CHAIN KILLS FOR COMBO",
         "WATCH FOR RED LASERS",
       ];
-      this.setBanner(`WAVE ${this.wave}`, tips[(this.wave - 1) % tips.length], "#4ff0ff", 2);
+      const opening = this.wave === 1 && this.stage.num > 0;
+      const title = opening ? this.stage.name : `WAVE ${this.wave}`;
+      this.setBanner(title, opening ? `STAGE ${this.stage.num} // ${this.stage.waves} WAVES` : tips[(this.wave - 1) % tips.length], this.stage.theme.glow[0], 2);
     }
-    const crateCount = 1 + (this.wave % 2 === 0 ? 1 : 0) + (this.wave > 6 ? 1 : 0);
+    const crateCount = 1 + (this.wave % 2 === 0 ? 1 : 0) + (this.level > 6 ? 1 : 0);
     for (let i = 0; i < crateCount; i++) this.spawnCrate();
   }
 
@@ -658,7 +586,7 @@ export class Engine {
       const y = rand(A.y + 30, AB - 30);
       if (Math.hypot(x - this.player.x, y - this.player.y) < 50) continue;
       if (this.crates.some((c) => Math.hypot(c.x - x, c.y - y) < 30)) continue;
-      this.crates.push({ id: this.nextId++, x, y, r: 7, hp: 4 + this.wave * 0.4, flash: 0, dead: false });
+      this.crates.push({ id: this.nextId++, x, y, r: 7, hp: 4 + this.level * 0.4, flash: 0, dead: false });
       return;
     }
   }
@@ -676,21 +604,10 @@ export class Engine {
     }
     this.sfx.unlock();
     if (code === "KeyM") this.toggleSound();
-    if (code === "KeyN") this.toggleMusic();
     if (code === "KeyF") this.cb.onFullscreen();
     if ((code === "KeyP" || code === "Escape") && (this.status === "playing" || this.status === "paused")) {
       e.preventDefault();
       this.togglePause();
-      return;
-    }
-    if (code === "Enter" && (this.status === "menu" || this.status === "gameover")) {
-      e.preventDefault();
-      this.start();
-      return;
-    }
-    if (code === "Enter" && this.status === "stageclear") {
-      e.preventDefault();
-      this.nextStage();
       return;
     }
     if (this.status === "upgrade") {
@@ -702,42 +619,36 @@ export class Engine {
     if (code === "Space" || code === "ShiftLeft" || code === "ShiftRight") this.useAbility();
     if (code === "KeyQ") this.cycle(-1);
     if (code === "KeyE") this.cycle(1);
-    const slotKeys = [
-      "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
-      "Digit0", "Minus", "Equal", "Backquote", "BracketLeft", "BracketRight", "Semicolon",
-      "Quote", "Comma", "Period", "Slash",
-    ];
+    const slotKeys = ["Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal"];
     const slot = slotKeys.indexOf(code);
-    if (slot >= 0 && slot < WEAPONS.length) this.switchWeapon(WEAPONS[slot].id);
+    if (slot >= 0) this.switchWeapon(WEAPONS[slot].id);
     this.keys.add(code);
   };
 
   private onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
-  private onBlur = () => this.clearInputs();
+  private onBlur = () => {
+    this.clearInputs();
+    // On a phone, losing focus means the notification shade or a dialog now covers the game.
+    if (this.touchUi) this.pause();
+  };
   private onVisibility = () => {
     if (document.hidden && this.status === "playing") this.togglePause();
-    // Mobile WebViews suspend audio while backgrounded; resume on return.
-    if (!document.hidden) this.sfx.unlock();
   };
   private onContext = (e: Event) => e.preventDefault();
 
-  private toCanvas(e: PointerEvent | WheelEvent) {
+  /** Screen position to arena coordinates, exact at any size, zoom or pixel ratio. */
+  private toWorld(e: PointerEvent) {
     const r = this.canvas.getBoundingClientRect();
-    return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H };
-  }
-
-  private buttonAt(x: number, y: number): keyof typeof BTN | null {
-    if (this.status !== "playing" && this.status !== "paused") return null;
-    for (const key of Object.keys(BTN) as (keyof typeof BTN)[]) {
-      const b = BTN[key];
-      if (x >= b.x - 2 && x <= b.x + BTN_SIZE + 2 && y >= b.y - 4 && y <= b.y + BTN_SIZE + 4) return key;
-    }
-    return null;
+    const { scale, ox, oy } = this.view;
+    return {
+      x: ((e.clientX - r.left) / r.width) * (this.canvas.width / scale) - ox,
+      y: ((e.clientY - r.top) / r.height) * (this.canvas.height / scale) - oy,
+    };
   }
 
   private onPointerMove = (e: PointerEvent) => {
     if (e.pointerType !== "mouse") return;
-    const p = this.toCanvas(e);
+    const p = this.toWorld(e);
     this.mouse.x = p.x;
     this.mouse.y = p.y;
     this.mouse.active = true;
@@ -747,12 +658,7 @@ export class Engine {
 
   private onPointerDown = (e: PointerEvent) => {
     this.sfx.unlock();
-    const p = this.toCanvas(e);
-    const btn = this.buttonAt(p.x, p.y);
-    if (btn) {
-      this.pressedBtn = btn;
-      return;
-    }
+    const p = this.toWorld(e);
     if (e.pointerType !== "mouse" || e.button !== 0 || this.status !== "playing") return;
     this.mouse.x = p.x;
     this.mouse.y = p.y;
@@ -769,16 +675,6 @@ export class Engine {
 
   private onPointerUp = (e: PointerEvent) => {
     if (e.pointerType === "mouse") this.mouse.down = false;
-    if (this.pressedBtn) {
-      const p = this.toCanvas(e);
-      const btn = this.buttonAt(p.x, p.y);
-      if (btn === this.pressedBtn) {
-        if (btn === "mute") this.toggleSound();
-        if (btn === "pause") this.togglePause();
-        if (btn === "full") this.cb.onFullscreen();
-      }
-      this.pressedBtn = null;
-    }
   };
 
   private onWheel = (e: WheelEvent) => {
@@ -793,13 +689,9 @@ export class Engine {
   private clearInputs() {
     this.keys.clear();
     this.mouse.down = false;
-    this.touchFire = false;
+    this.touchAim = { x: 0, y: 0, held: false, pushed: false, tapped: false, since: 0, keepUntil: 0 };
     this.touchMove.x = 0;
     this.touchMove.y = 0;
-    this.aimStick.x = 0;
-    this.aimStick.y = -1;
-    this.aimStick.mag = 0;
-    this.aimStick.active = false;
     this.railCharge = -1;
   }
 
@@ -820,13 +712,80 @@ export class Engine {
 
   /* ------------------------------ Loop ------------------------------ */
 
+  private markStale = () => {
+    this.stale = true;
+  };
+
+  /**
+   * Fits the game to its container. The canvas buffer is always the container's exact size times the
+   * pixel ratio (at most 2), so nothing is stretched and touches land where they look. The arena takes
+   * the largest size that fits inside the container's padding; the backdrop fills everything else.
+   */
+  private fit() {
+    this.stale = false;
+    const box = this.host.getBoundingClientRect();
+    if (box.width < 1 || box.height < 1) return;
+    const ratio = this.lowFx ? 1 : Math.min(2, window.devicePixelRatio || 1);
+    const bw = Math.max(1, Math.round(box.width * ratio));
+    const bh = Math.max(1, Math.round(box.height * ratio));
+    if (this.canvas.width !== bw) this.canvas.width = bw;
+    if (this.canvas.height !== bh) this.canvas.height = bh;
+    this.canvas.style.width = `${box.width}px`;
+    this.canvas.style.height = `${box.height}px`;
+
+    const pad = getComputedStyle(this.host);
+    const left = parseFloat(pad.paddingLeft) * ratio;
+    const top = parseFloat(pad.paddingTop) * ratio;
+    const roomW = Math.max(1, bw - left - parseFloat(pad.paddingRight) * ratio);
+    const roomH = Math.max(1, bh - top - parseFloat(pad.paddingBottom) * ratio);
+    const largest = Math.min(roomW / (A.w + FRAME * 2), roomH / (A.h + FRAME * 2));
+    // Whole-number scaling keeps every art pixel the same size. Used when it costs little room.
+    const whole = Math.floor(largest);
+    const scale = whole > 0 && whole / largest > 0.93 ? whole : largest;
+    const w = Math.ceil(bw / scale);
+    const h = Math.ceil(bh / scale);
+    this.view = {
+      w, h, scale,
+      ox: Math.round((left + roomW / 2) / scale - (A.x + A.w / 2)),
+      oy: Math.round((top + roomH / 2) / scale - (A.y + A.h / 2)),
+    };
+    const key = `${w}x${h}-${this.stage.id}`;
+    if (key === this.painted) return;
+    this.painted = key;
+    this.world.width = w;
+    this.world.height = h;
+    this.deepLayer = paintDeep(w + 64, h + 64, this.stage.theme);
+    this.vignette = paintVignette(w, h);
+  }
+
+  /** Paints the floor and lamps in the stage's colors; the backdrop follows with the next fit. */
+  private dress() {
+    const { theme } = this.stage;
+    this.floorLayer = paintFloor(A.w, A.h, theme);
+    const lamp = (x: number, y: number, i: number, ph: number) => this.lamps.push({ x, y, color: theme.glow[i % 3], ph });
+    this.lamps = [];
+    for (let i = 0; i < 9; i++) lamp(A.x + 26 + i * 52, A.y + 1, i, i * 0.7);
+    for (let i = 0; i < 9; i++) lamp(A.x + 26 + i * 52, AB - 2, i + 1, i * 0.5 + 2);
+    for (let i = 0; i < 4; i++) lamp(A.x + 1, A.y + 30 + i * 50, i, i);
+    for (let i = 0; i < 4; i++) lamp(AR - 2, A.y + 30 + i * 50, i + 2, i + 1);
+    this.stale = true;
+  }
+
+  private track() {
+    if (this.status === "menu" || this.status === "gameover" || this.status === "victory") return "menu";
+    return this.bossPending > 0 || this.enemies.some((e) => e.kind === "boss") ? "boss" : "battle";
+  }
+
   private loop = (now: number) => {
     if (this.destroyed) return;
-    const dt = Math.min(0.033, Math.max(0, (now - this.last) / 1000));
+    const gap = now - this.last;
+    const dt = Math.min(0.033, Math.max(0, gap / 1000));
+    if (gap > 0) this.fps += (1000 / gap - this.fps) * 0.05;
     this.last = now;
     this.time += dt;
+    if (this.stale) this.fit();
     if (this.status === "playing") this.update(dt);
-    this.music.tick();
+    this.sfx.tick(this.track(), STAGE_KEYS[this.stage.num], this.status === "paused" || this.status === "upgrade");
     this.render();
     this.raf = requestAnimationFrame(this.loop);
   };
@@ -852,12 +811,8 @@ export class Engine {
     this.updatePlayer(dt);
     if (this.status !== "playing") return;
 
-    const firing =
-      this.mouse.down ||
-      this.touchFire ||
-      (this.aimStick.active && this.aimStick.mag > 0.2) ||
-      this.keys.has("KeyJ") ||
-      this.keys.has("KeyK");
+    const firing = this.wantsFire();
+    this.spin = clamp(this.spin + (firing && this.current === "vulcan" ? dt / 1.1 : -dt / 0.5), 0, 1);
     if (firing) this.fire();
     this.updateRail(dt);
 
@@ -866,10 +821,7 @@ export class Engine {
     this.updateShots(dt);
     this.updateEShots(dt);
     this.updateHoles(dt);
-    this.updateHazards(dt);
-    this.updateTurrets(dt);
-    this.updateFields(dt);
-    this.updateOrbital(dt);
+    this.updateMeteors(dt);
     this.updateDrone(dt);
     this.updatePickups(dt);
     this.updateFx(dt);
@@ -889,6 +841,17 @@ export class Engine {
     }
   }
 
+  private wantsFire() {
+    if (this.mouse.down || this.keys.has("KeyJ") || this.keys.has("KeyK")) return true;
+    const aim = this.touchAim;
+    const push = Math.hypot(aim.x, aim.y);
+    if (aim.held && push > (this.autoFire ? AIM_DEADZONE : EDGE_FIRE)) return true;
+    const resting = this.autoFire && aim.held && this.elapsed - aim.since > AUTO_FIRE_DELAY;
+    if (!resting && !aim.tapped) return false;
+    aim.tapped = false;
+    return this.nearestEnemy(this.player.x, this.player.y, AUTO_AIM_RANGE) !== null;
+  }
+
   /* ------------------------------ Player ------------------------------ */
 
   private updatePlayer(dt: number) {
@@ -898,6 +861,8 @@ export class Engine {
     p.overdrive = Math.max(0, p.overdrive - dt);
     p.phase = Math.max(0, p.phase - dt);
     p.kick = Math.max(0, p.kick - dt * 30);
+    p.barrier = Math.max(0, p.barrier - dt);
+    if (p.barrier > 0) p.hp = Math.min(p.maxHp, p.hp + 5 * dt);
     p.shieldDelay -= dt;
     if (this.character === "volt" && p.shieldDelay <= 0 && p.shield < p.maxShield) {
       p.shield = Math.min(p.maxShield, p.shield + 14 * dt);
@@ -949,22 +914,15 @@ export class Engine {
       this.addP(p.x + rand(-6, 6), p.y + rand(-6, 6), 0, rand(-12, -4), 0.5, "#b48cff", 1, 1);
     }
 
-    // Aim — right stick first, then mouse, otherwise auto-aim (keyboard / d-pad).
+    // Aim — a pushed stick wins, then the mouse when in use, otherwise auto-aim.
+    const stick = this.touchAim;
     const usingMouse = this.mouse.active && !this.touchActive && (this.mouse.down || this.elapsed - this.mouse.moveAt < 2.5);
-    if (this.aimStick.active && this.aimStick.mag > 0.18) {
-      const raw = Math.atan2(this.aimStick.y, this.aimStick.x);
-      const target = this.nearestEnemy(p.x, p.y, 250);
-      if (target) {
-        const diff = angDiff(Math.atan2(target.y - p.y, target.x - p.x), raw);
-        // Gentle magnetism keeps thumb aiming accurate without taking over.
-        p.aim = Math.abs(diff) < 0.42 ? raw + diff : raw;
-      } else {
-        p.aim = raw;
-      }
+    if (stick.held && Math.hypot(stick.x, stick.y) > AIM_DEADZONE) {
+      p.aim = Math.atan2(stick.y, stick.x);
     } else if (usingMouse) {
       p.aim = Math.atan2(this.mouse.y - (p.y + 1), this.mouse.x - p.x);
-    } else {
-      const t = this.nearestEnemy(p.x, p.y, 230);
+    } else if (this.elapsed >= stick.keepUntil) {
+      const t = this.nearestEnemy(p.x, p.y, AUTO_AIM_RANGE);
       if (t) p.aim = Math.atan2(t.y - p.y, t.x - p.x);
       else if (p.moving) p.aim = Math.atan2(mv.y, mv.x);
     }
@@ -1001,188 +959,96 @@ export class Engine {
       this.burst(p.x, p.y - 8, "#7dfcff", 10, 40);
       this.addText("DRONE ONLINE", p.x, p.y - 14, "#7dfcff", 7);
       this.sfx.play("weapon");
-    } else if (this.character === "titan") {
-      // Ground Slam: leap forward then stun everything nearby.
-      const mv = this.getMovement();
-      const ang = Math.hypot(mv.x, mv.y) > 0.1 ? Math.atan2(mv.y, mv.x) : p.aim;
-      p.dashX = Math.cos(ang);
-      p.dashY = Math.sin(ang);
-      p.dashT = 0.12;
-      p.invuln = Math.max(p.invuln, 0.3);
-      const sx = p.x + p.dashX * 22;
-      const sy = p.y + p.dashY * 22;
-      this.effects.push({ t: "ring", x: sx, y: sy, r: 4, max: 46, life: 0.3, dur: 0.3, color: "#ff9a4d" });
-      for (let i = 0; i < 20; i++) {
-        const a2 = (i / 20) * TAU;
-        this.addP(sx, sy, Math.cos(a2) * 150, Math.sin(a2) * 150, 0.3, "#ffe6c4", 2, 3);
-      }
-      for (const e of this.enemies) {
-        if (e.dead || e.spawnT > 0) continue;
-        const d = Math.hypot(e.x - sx, e.y - sy);
-        if (d > 46 + e.r) continue;
-        const nd = d || 1;
-        this.damageEnemy(e, 6 * this.stats.dmg, { dk: "shock", knock: 220, dirX: (e.x - sx) / nd, dirY: (e.y - sy) / nd });
-        e.freeze = Math.max(e.freeze, 1.1);
-        this.addText("STUN", e.x, e.y - e.r - 8, "#ffe14a", 6);
-      }
-      for (const b of this.eShots) if (Math.hypot(b.x - sx, b.y - sy) < 46) b.dead = true;
-      this.shake = Math.max(this.shake, 4);
-      this.sfx.play("explosion");
-    } else if (this.character === "nova") {
-      // Time Field: dome that slows enemies and their projectiles.
-      this.timeField = { x: p.x, y: p.y, r: 62, t: 3.5 };
-      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: 62, life: 0.4, dur: 0.4, color: "#4fd8ff" });
-      this.addText("TIME FIELD", p.x, p.y - 14, "#4fd8ff", 7);
-      this.sfx.play("phase");
-    } else if (this.character === "viper") {
-      // Bio-Burst: toxic nova that poisons and weakens.
-      this.bioBurst = 0.5;
-      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: 58, life: 0.45, dur: 0.45, color: "#7dff5c" });
-      for (const e of this.enemies) {
-        if (e.dead || e.spawnT > 0) continue;
-        const d = Math.hypot(e.x - p.x, e.y - p.y);
-        if (d > 58 + e.r) continue;
-        e.burn = 3;
-        e.burnDps = 3.2;
-        e.slow = 1.5;
-        this.damageEnemy(e, 4 * this.stats.dmg, { dk: "acid", knock: 60, dirX: (e.x - p.x) / (d || 1), dirY: (e.y - p.y) / (d || 1) });
-      }
-      for (let i = 0; i < 22; i++) {
-        const a2 = (i / 22) * TAU;
-        this.addP(p.x, p.y, Math.cos(a2) * 120, Math.sin(a2) * 120, 0.5, "#a8ff3d", 2, 3);
-      }
-      this.sfx.play("freeze");
-    } else {
+    } else if (this.character === "phantom") {
       p.phase = 2;
       p.nextCrit = true;
       this.burst(p.x, p.y, "#b48cff", 14, 45);
       this.addText("PHASE", p.x, p.y - 14, "#d2b8ff", 7);
       this.sfx.play("phase");
-    }
-    if (this.character === "aegis") {
-      // Barrier Wall: horizontal energy wall in front of the player.
-      const y = clamp(p.y, A.y + 20, AB - 20);
-      this.barrier = { x1: A.x, x2: AR, y, t: 4 };
-      this.addText("BARRIER UP", p.x, p.y - 14, "#ffd34d", 7);
-      this.sfx.play("weapon");
+    } else if (this.character === "nova") {
+      this.explosion(p.x, p.y, 64, 9 * this.stats.dmg, { palette: "nova" });
+      for (const b of this.eShots) if (Math.hypot(b.x - p.x, b.y - p.y) < 90) b.dead = true;
+      this.sfx.play("shockwave");
+    } else if (this.character === "glace") {
+      for (const e of this.enemies) {
+        if (e.dead || e.spawnT > 0 || Math.hypot(e.x - p.x, e.y - p.y) > 95) continue;
+        e.freeze = e.kind === "boss" ? 0.7 : 2;
+        this.damageEnemy(e, 2 * this.stats.dmg, { dk: "cryo" });
+        this.burst(e.x, e.y, "#bfefff", 6, 35);
+      }
+      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 6, max: 95, life: 0.4, dur: 0.4, color: "#bfefff" });
+      this.addText("DEEP FREEZE", p.x, p.y - 14, "#bfefff", 7);
+      this.sfx.play("freeze");
+    } else if (this.character === "aegis") {
+      p.barrier = 4;
+      this.effects.push({ t: "ring", x: p.x, y: p.y, r: 4, max: BARRIER_RADIUS, life: 0.3, dur: 0.3, color: "#4fe08a" });
+      this.addText("BARRIER", p.x, p.y - 14, "#8dffb8", 7);
+      this.sfx.play("barrier");
+    } else {
+      this.blinkStrike();
     }
     p.abilityCd = cd;
     p.abilityMax = cd;
   }
 
-  private updateFields(dt: number) {
-    if (this.timeField.t > 0) {
-      this.timeField.t -= dt;
-      const f = this.timeField;
-      for (const e of this.enemies) {
-        if (e.dead || e.spawnT > 0) continue;
-        if (Math.hypot(e.x - f.x, e.y - f.y) < f.r) e.slow = Math.max(e.slow, 0.2);
-      }
-      for (const b of this.eShots) {
-        if (Math.hypot(b.x - f.x, b.y - f.y) < f.r) {
-          b.x -= b.vx * dt * 0.45;
-          b.y -= b.vy * dt * 0.45;
-        }
-      }
-      if (Math.random() < 0.3) {
-        const a = rand(0, TAU);
-        this.addP(f.x + Math.cos(a) * f.r, f.y + Math.sin(a) * f.r, 0, -14, 0.5, "#4fd8ff", 1, 0);
-      }
+  /** Razor: appears behind an enemy, the one being aimed at if there is one, and cuts everything close by. */
+  private blinkStrike() {
+    const p = this.player;
+    const target = this.targetAhead(160, 0.9) ?? this.nearestEnemy(p.x, p.y, 160);
+    const a = target ? Math.atan2(target.y - p.y, target.x - p.x) : p.aim;
+    const reach = target ? Math.hypot(target.x - p.x, target.y - p.y) + target.r + 8 : 60;
+    for (let i = 0; i < 6; i++) {
+      this.ghosts.push({ x: p.x + Math.cos(a) * reach * (i / 6), y: p.y + Math.sin(a) * reach * (i / 6), life: 0.12 + i * 0.03, flip: Math.cos(a) < 0 });
     }
-    if (this.barrier.t > 0) {
-      this.barrier.t -= dt;
-      if (Math.random() < 0.4) {
-        this.addP(rand(A.x + 8, AR - 8), this.barrier.y, 0, rand(-6, 6), 0.4, "#ffd34d", 1, 0);
-      }
+    p.x = clamp(p.x + Math.cos(a) * reach, A.x + p.r + 1, AR - p.r - 1);
+    p.y = clamp(p.y + Math.sin(a) * reach, A.y + p.r + 1, AB - p.r - 1);
+    p.invuln = Math.max(p.invuln, 0.45);
+    for (const e of this.enemies) {
+      const d = Math.hypot(e.x - p.x, e.y - p.y) || 1;
+      if (e.dead || e.spawnT > 0 || d - e.r > 32) continue;
+      this.damageEnemy(e, 13 * this.stats.dmg, { dk: "melee", crit: true, critMul: 1.6, knock: 120, dirX: (e.x - p.x) / d, dirY: (e.y - p.y) / d });
     }
-    if (this.bioBurst > 0) this.bioBurst -= dt;
+    for (const turn of [0, Math.PI]) {
+      this.effects.push({ t: "slash", x: p.x, y: p.y, a: a + turn, r: 30, life: 0.2, dur: 0.2, color: "#ff4a5a" });
+    }
+    this.sfx.play("blink");
   }
 
-  /** Blocks enemy fire at the Barrier Wall while the player's shots pass. */
-  private updateOrbital(dt: number) {
-    const o = this.orbital;
-    if (o.t < 0) return;
-    o.t -= dt;
-    if (o.phase === 0) {
-      if (o.t <= 0) {
-        o.phase = 1;
-        o.t = 1.1;
-        this.shake = Math.max(this.shake, 6);
-        this.hitstop = Math.max(this.hitstop, 0.03);
-        this.sfx.play("rail");
-      }
-      return;
-    }
-    // X and Y beams: diagonal cross through the marked point.
-    const dmg = WEAPON_BY_ID.orbital.damage * this.stats.dmg * (1 + 0.25 * (this.inv.orbital.tier - 1));
-    const { crit, mul } = this.rollCrit();
-    for (const sign of [1, -1]) {
-      const dx = sign * 0.6;
-      const dy = sign * 0.8;
-      const t = (o.x - dx * 400 - o.x) * 0;
-      void t;
-      for (const e of this.enemies) {
-        if (e.dead || e.spawnT > 0) continue;
-        const px = e.x - o.x;
-        const py = e.y - o.y;
-        const along = px * dx + py * dy;
-        const perp = Math.abs(px * dy - py * dx);
-        if (perp < e.r + 7 && along > -400 && along < 400) {
-          this.damageEnemy(e, dmg, { dk: "beam", crit, critMul: mul, knock: 140, dirX: dy, dirY: dx });
-        }
-      }
-    }
-    for (const c of this.crates) {
-      if (Math.hypot(c.x - o.x, c.y - o.y) < 40) this.damageCrate(c, dmg);
-    }
-    for (let i = 0; i < 4; i++) {
-      const sign = Math.random() < 0.5 ? 1 : -1;
-      const d = rand(0, 300);
-      this.addP(o.x + sign * 0.6 * d, o.y + sign * 0.8 * d, rand(-30, 30), rand(-30, 30), 0.3, pick(["#ff4fd8", "#ffffff", "#ffe14a"]), 2, 3);
-    }
-    this.shake = Math.max(this.shake, 3);
-    if (o.t <= 0) {
-      this.effects.push({ t: "ring", x: o.x, y: o.y, r: 5, max: 70, life: 0.4, dur: 0.4, color: "#ff4fd8" });
-      this.orbital = { x: 0, y: 0, t: -1, phase: 0 };
-    }
-  }
-
-  private hurtPlayer(amount: number, raw = false) {
+  private hurtPlayer(amount: number) {
     const p = this.player;
     if (p.invuln > 0 || p.dashT > 0 || p.phase > 0 || this.status !== "playing") return;
-    // Titan's armor soak and Viper's hazard immunity.
-    let dmg = raw ? amount : Math.max(1, Math.round(amount));
-    if (raw && this.character === "viper") dmg *= 0.5;
-    if (this.character === "titan") dmg *= 0.75;
+    if (this.character === "aegis") amount *= 0.85;
+    if (p.barrier > 0) amount *= 0.5;
+    let rem = Math.round(amount);
     if (p.shield > 0) {
-      const absorb = Math.min(p.shield, dmg);
+      const absorb = Math.min(p.shield, rem);
       p.shield -= absorb;
-      dmg -= absorb;
+      rem -= absorb;
       this.burst(p.x, p.y, "#4fc3ff", 6, 40);
       if (p.shield <= 0) this.sfx.play("shieldBreak");
     }
-    p.hp = Math.max(0, p.hp - dmg);
+    p.hp = Math.max(0, p.hp - rem);
     p.shieldDelay = 3;
-    if (raw) p.invuln = Math.max(p.invuln, 0.1);
-    else p.invuln = 0.55;
+    p.invuln = 0.55;
     this.shake = Math.max(this.shake, 4);
     this.hurtFlash = 0.28;
     this.addText(`-${Math.round(amount)}`, p.x, p.y - 12, "#ff4a5a", 7);
     this.burst(p.x, p.y, "#ff4a5a", 8, 55);
     this.sfx.play("hurt");
-    if (p.hp <= 0) this.gameOver();
+    this.cb.onHaptic(25);
+    if (p.hp <= 0) this.finish(false);
   }
 
-  private gameOver() {
-    this.status = "gameover";
+  /** Ends the run: the hero fell, or the last wave of a stage is beaten. */
+  private finish(won: boolean) {
+    this.status = won ? "victory" : "gameover";
+    this.screenAt = performance.now();
     this.clearInputs();
-    if (this.score >= this.best && this.score > 0) {
-      this.best = this.score;
-      this.newBest = true;
-      writeStore("xywar-best", String(this.best));
-    }
-    this.burst(this.player.x, this.player.y, "#ff9a4d", 34, 100);
-    this.sfx.play("gameOver");
+    this.newBest = recordRun(this.stage.id, this.score, won);
+    this.banner = null;
+    if (!won) this.burst(this.player.x, this.player.y, "#ff9a4d", 34, 100);
+    this.sfx.play(won ? "victory" : "gameOver");
+    this.cb.onHaptic(60);
     this.emit();
   }
 
@@ -1228,13 +1094,13 @@ export class Engine {
     return d;
   }
 
-  private rollCrit() {
+  private rollCrit(bonus = 0) {
     const p = this.player;
     if (p.nextCrit) {
       p.nextCrit = false;
       return { crit: true, mul: 3 };
     }
-    const chance = CHARACTERS[this.character].crit + this.stats.crit;
+    const chance = CHARACTERS[this.character].crit + this.stats.crit + bonus;
     return Math.random() < chance ? { crit: true, mul: 2 } : { crit: false, mul: 1 };
   }
 
@@ -1263,7 +1129,8 @@ export class Engine {
       this.sfx.play("railCharge");
       return;
     }
-    this.fireCd = w.rate / (this.stats.rate * (this.player.overdrive > 0 ? 1.8 : 1));
+    const windUp = w.id === "vulcan" ? 2.8 - 1.8 * this.spin : 1;
+    this.fireCd = (w.rate * windUp) / (this.stats.rate * (this.player.overdrive > 0 ? 1.8 : 1));
     if (w.ammo) s.ammo--;
     if (w.heat) {
       s.heat += w.heat;
@@ -1284,13 +1151,13 @@ export class Engine {
   private spawnShot(o: {
     kind: ShotKind; angle: number; speed: number; dmg: number; dk: DamageKind;
     r?: number; life?: number; pierce?: number; bounces?: number; crit?: boolean; critMul?: number;
-    knock?: number; color: string; x?: number; y?: number; phase?: number; charge?: number; dist?: number;
+    knock?: number; color: string; x?: number; y?: number;
   }, twinOk = true) {
     const mz = o.x !== undefined && o.y !== undefined ? { x: o.x, y: o.y } : this.muzzle();
     const offs = twinOk && this.stats.twin > 0 ? (this.stats.twin === 1 ? [-2.5, 2.5] : [-4, 0, 4]) : [0];
     const px = -Math.sin(o.angle);
     const py = Math.cos(o.angle);
-    const pierceBonus = ["bullet", "pellet", "plasma", "shard"].includes(o.kind) ? this.stats.pierce : 0;
+    const pierceBonus = ["bullet", "pellet", "plasma", "shard", "slug", "needle"].includes(o.kind) ? this.stats.pierce : 0;
     for (const off of offs) {
       const life = o.life ?? 1.2;
       this.shots.push({
@@ -1299,7 +1166,7 @@ export class Engine {
         r: o.r ?? 1.5, life, max: life, dmg: o.dmg * (offs.length > 1 ? 0.8 : 1), dk: o.dk,
         pierce: (o.pierce ?? 0) + pierceBonus, bounces: o.bounces ?? 0, hit: new Map(),
         crit: o.crit ?? false, critMul: o.critMul ?? 1, knock: o.knock ?? 40, color: o.color,
-        spin: 0, dead: false, phase: o.phase, dist: o.dist ?? 0, charge: o.charge,
+        spin: 0, dead: false,
       });
     }
   }
@@ -1320,11 +1187,11 @@ export class Engine {
     const a = p.aim;
     const tier = this.inv[w.id].tier;
     const dmg = this.weaponDamage(w);
-    const { crit, mul } = this.rollCrit();
+    const { crit, mul } = this.rollCrit(w.id === "revolver" ? 0.2 : 0);
     const mz = this.muzzle();
     p.kick = w.recoil;
     this.shake = Math.max(this.shake, w.shake);
-    if (w.id !== "katana" && w.id !== "flame") {
+    if (w.id !== "katana") {
       this.effects.push({ t: "flash", x: mz.x, y: mz.y, life: 0.05, dur: 0.05, size: 2 + Math.min(4, w.recoil * 0.6), color: w.glow });
     }
     this.sfx.play(w.id as SfxName);
@@ -1372,141 +1239,85 @@ export class Engine {
       case "blackhole":
         this.spawnShot({ ...base, kind: "orb", angle: a, speed: w.speed, r: 4, life: 0.85, color: "#a35cff" }, false);
         break;
-      case "hammer":
-        this.hammerSlam(dmg, crit, mul, tier);
+      case "burst":
+        for (let i = 0; i < 3; i++) {
+          this.spawnShot({ ...base, kind: "bullet", angle: a, speed: w.speed, x: mz.x - Math.cos(a) * i * 8, y: mz.y - Math.sin(a) * i * 8 });
+        }
+        this.casing(w.color);
         break;
-      case "disc":
-        this.spawnShot({ ...base, kind: "disc", angle: a, speed: w.speed, r: 5, life: 3, pierce: 99, knock: 70, color: "#4fe0ff", phase: 1, dist: 0 }, false);
+      case "revolver":
+        this.spawnShot({ ...base, kind: "slug", angle: a, speed: w.speed, r: 2.5, knock: 190 });
+        this.casing(w.color);
         break;
-      case "mortar":
-        this.spawnShot({ ...base, kind: "grenade", angle: a, speed: w.speed, r: 3, life: 1.5, color: "#d9ff5c" }, false);
+      case "grenade":
+        this.spawnShot({ ...base, kind: "grenade", angle: a, speed: w.speed, r: 3, life: 1, bounces: 3, color: w.color });
         break;
-      case "mirror":
-        this.spawnShot({ ...base, kind: "mirror", angle: a, speed: w.speed, r: 2.5, life: 2.2, pierce: 2, bounces: 3 + tier, color: "#7dfcff" }, false);
+      case "needler":
+        this.spawnShot({ ...base, kind: "needle", angle: a + rand(-0.05, 0.05), speed: w.speed, knock: 8, color: w.color });
         break;
-      case "acid":
-        this.spawnShot({ ...base, kind: "blob", angle: a + rand(-0.14, 0.14), speed: w.speed * rand(0.85, 1.1), r: 2.5, life: 0.55, pierce: 99, knock: 4, color: "#a8ff3d" }, false);
+      case "swarm":
+        for (let i = -1; i <= 1; i++) {
+          this.spawnShot({ ...base, kind: "missile", angle: a + i * 0.5, speed: w.speed, r: 2, life: 2.2, color: w.color }, false);
+        }
         break;
-      case "tesla":
-        this.deployTurret(tier);
+      case "prism":
+        this.prismBeam(w, dmg, crit, mul, tier);
         break;
-      case "bow":
-        this.spawnShot({ ...base, kind: "arrow", angle: a, speed: w.speed, r: 3, life: 1.6, pierce: 1, knock: 40, color: "#ffd166", charge: 0.18 }, false);
+      case "vulcan":
+        this.spawnShot({ ...base, kind: "bullet", angle: a + rand(-0.08, 0.08), speed: w.speed });
+        this.casing(w.color);
         break;
-      case "orbital":
-        this.orbital = { x: mz.x + Math.cos(a) * 90, y: mz.y + Math.sin(a) * 90, t: 1.05, phase: 0 };
-        void w;
-        this.effects.push({ t: "ring", x: this.orbital.x, y: this.orbital.y, r: 3, max: 22, life: 0.5, dur: 0.5, color: "#ff4fd8" });
+      case "meteor":
+        this.callMeteor(dmg, crit, mul);
         break;
       default:
         break;
     }
   }
 
-  /** Gravity Hammer: radial shockwave that also shatters front shields. */
-  private hammerSlam(dmg: number, crit: boolean, mul: number, tier: number) {
-    const p = this.player;
-    const radius = 40 + tier * 6;
-    this.effects.push({ t: "ring", x: p.x, y: p.y, r: 5, max: radius, life: 0.3, dur: 0.3, color: "#ff8c3d" });
-    for (let i = 0; i < 18; i++) {
-      const a = (i / 18) * TAU;
-      this.addP(p.x + Math.cos(a) * 8, p.y + Math.sin(a) * 8, Math.cos(a) * 130, Math.sin(a) * 130, 0.3, "#ffd9a8", 2, 3);
-    }
+  /** Tests whether something of radius `r` at (x, y) is crossed by a beam from the muzzle. */
+  private beamFrom(mz: { x: number; y: number }, angle: number, range: number, width: number) {
+    const dx = Math.cos(angle);
+    const dy = Math.sin(angle);
+    return (x: number, y: number, r: number) => {
+      const along = (x - mz.x) * dx + (y - mz.y) * dy;
+      return along >= -4 && along <= range + r && Math.abs((x - mz.x) * dy - (y - mz.y) * dx) < r + width;
+    };
+  }
+
+  private prismBeam(w: WeaponDef, dmg: number, crit: boolean, mul: number, tier: number) {
+    const { aim } = this.player;
+    const mz = this.muzzle();
+    const range = 170 + tier * 25;
+    const dirX = Math.cos(aim);
+    const dirY = Math.sin(aim);
+    const hits = this.beamFrom(mz, aim, range, 2);
     for (const e of this.enemies) {
-      if (e.dead || e.spawnT > 0) continue;
-      const d = Math.hypot(e.x - p.x, e.y - p.y);
-      if (d > radius + e.r) continue;
-      const nd = d || 1;
-      const res = this.damageEnemy(e, dmg * (1 - 0.45 * Math.min(1, d / radius)), {
-        dk: "shock", crit, critMul: mul, knock: 260, dirX: (e.x - p.x) / nd, dirY: (e.y - p.y) / nd,
-      });
-      // The slam crushes shield brutes regardless of facing.
-      if (res === "blocked" && e.kind === "brute") {
-        e.shieldHp = 0;
-        this.damageEnemy(e, dmg, { dk: "melee", crit, critMul: mul, knock: 180, dirX: (e.x - p.x) / nd, dirY: (e.y - p.y) / nd });
-        this.addText("SHATTER", e.x, e.y - e.r - 8, "#ff8c3d", 7);
-      }
+      if (e.dead || e.spawnT > 0 || !hits(e.x, e.y, e.r)) continue;
+      this.damageEnemy(e, dmg, { dk: w.dk, crit, critMul: mul, knock: 5, dirX, dirY });
+      if (Math.random() < 0.4) this.burst(e.x, e.y, w.color, 1, 40);
     }
-    for (const c of this.crates) if (Math.hypot(c.x - p.x, c.y - p.y) < radius) this.damageCrate(c, dmg);
-    for (const h of this.hazards) if (h.kind === "barrel" && Math.hypot(h.x - p.x, h.y - p.y) < radius) this.hurtHazard(h, dmg);
-    // clears close enemy fire
-    for (const b of this.eShots) if (Math.hypot(b.x - p.x, b.y - p.y) < radius) { b.dead = true; this.burst(b.x, b.y, "#ffd9a8", 3, 30); }
-    this.shake = Math.max(this.shake, 3.5);
-    this.sfx.play("explosion");
+    for (const c of this.crates) if (!c.dead && hits(c.x, c.y, c.r)) this.damageCrate(c, dmg);
+    this.effects.push({ t: "beam", x1: mz.x, y1: mz.y, x2: mz.x + dirX * range, y2: mz.y + dirY * range, life: 0.07, dur: 0.07, color: w.color, size: tier });
   }
 
-  /** Tesla Coil Turret: deploys an auto-zapping coil, capped at two. */
-  private deployTurret(tier: number) {
-    if (this.turrets.length >= 2) {
-      const oldest = this.turrets[0];
-      this.burst(oldest.x, oldest.y, "#9d7dff", 10, 40);
-      this.turrets.shift();
-    }
+  /** Lands where the mouse points, on the enemy being aimed at, or a little way ahead. */
+  private callMeteor(dmg: number, crit: boolean, mul: number) {
     const p = this.player;
-    const a = rand(0, TAU);
-    const x = clamp(p.x + Math.cos(a) * 22, A.x + 10, AR - 10);
-    const y = clamp(p.y + Math.sin(a) * 22, A.y + 10, AB - 10);
-    this.turrets.push({ x, y, life: 12 + tier * 4, cd: 0.4, ang: 0, hp: 20, zap: 0, dead: false });
-    this.burst(x, y, "#9d7dff", 14, 55);
-    this.effects.push({ t: "ring", x, y, r: 3, max: 26, life: 0.35, dur: 0.35, color: "#9d7dff" });
-    this.addText("TURRET ONLINE", x, y - 14, "#9d7dff", 7);
-    this.sfx.play("weapon");
+    const target = this.mouse.down ? this.mouse : this.targetAhead(200, 0.6);
+    const x = clamp(target?.x ?? p.x + Math.cos(p.aim) * 90, A.x + 4, AR - 4);
+    const y = clamp(target?.y ?? p.y + Math.sin(p.aim) * 90, A.y + 4, AB - 4);
+    this.meteors.push({ x, y, t: METEOR_FALL, dmg, crit, critMul: mul });
   }
 
-  private updateTurrets(dt: number) {
-    const bonus = this.character === "aegis" ? 1.2 : 1;
-    for (const t of this.turrets) {
-      t.life -= dt;
-      t.zap = Math.max(0, t.zap - dt);
-      if (t.life <= 0) {
-        t.dead = true;
-        this.burst(t.x, t.y, "#9d7dff", 12, 45);
-        continue;
-      }
-      t.cd -= dt;
-      if (t.cd > 0) continue;
-      const target = this.nearestEnemy(t.x, t.y, 130);
-      if (!target) {
-        t.cd = 0.2;
-        continue;
-      }
-      t.ang = Math.atan2(target.y - t.y, target.x - t.x);
-      t.cd = 0.42;
-      t.zap = 0.14;
-      const dmg = 4.5 * this.stats.dmg * bonus * (1 + 0.3 * (this.inv.tesla.tier - 1));
-      const { crit, mul } = this.rollCrit();
-      this.chainFrom(t.x, t.y, dmg, crit, mul, 2 + this.inv.tesla.tier, target);
+  private updateMeteors(dt: number) {
+    for (const m of this.meteors) {
+      m.t -= dt;
+      const height = (m.t / METEOR_FALL) * 230;
+      this.addP(m.x + height * 0.35 + rand(-3, 3), m.y - height + rand(-3, 3), rand(5, 20), rand(-30, -10), 0.35, pick(["#ff5a36", "#ffd27a", "#8f3418"]), 2, 1);
+      if (m.t <= 0) this.explosion(m.x, m.y, 40 + this.inv.meteor.tier * 4, m.dmg, { crit: m.crit, critMul: m.critMul });
     }
-    this.turrets = this.turrets.filter((t) => !t.dead);
-  }
-
-  /** Chain lightning starting from an arbitrary point (shared by gun + turret). */
-  private chainFrom(
-    x: number, y: number, dmg: number, crit: boolean, mul: number, jumps: number, first: Enemy,
-  ) {
-    const pts: [number, number][] = [[x, y]];
-    const hit = new Set<number>();
-    let cur: Enemy | null = first;
-    for (let i = 0; i < jumps && cur; i++) {
-      const target: Enemy = cur;
-      pts.push([target.x, target.y]);
-      hit.add(target.id);
-      const prev = pts[pts.length - 2];
-      const d = Math.hypot(target.x - prev[0], target.y - prev[1]) || 1;
-      this.damageEnemy(target, dmg * (1 - i * 0.12), {
-        dk: "lightning", crit, critMul: mul, knock: 26, dirX: (target.x - prev[0]) / d, dirY: (target.y - prev[1]) / d,
-      });
-      this.burst(target.x, target.y, "#8af7ff", 4, 40);
-      let next: Enemy | null = null;
-      let nd = 70;
-      for (const e of this.enemies) {
-        if (e.dead || hit.has(e.id) || e.spawnT > 0) continue;
-        const dd = Math.hypot(e.x - target.x, e.y - target.y);
-        if (dd < nd) { nd = dd; next = e; }
-      }
-      cur = next;
-    }
-    this.effects.push({ t: "arc", pts, life: 0.15, dur: 0.15, color: "#8af7ff" });
+    this.meteors = this.meteors.filter((m) => m.t > 0);
   }
 
   private updateRail(dt: number) {
@@ -1535,11 +1346,7 @@ export class Engine {
     const mz = this.muzzle();
     const dx = Math.cos(p.aim);
     const dy = Math.sin(p.aim);
-    const inLine = (x: number, y: number, r: number) => {
-      const t = (x - mz.x) * dx + (y - mz.y) * dy;
-      if (t < -4) return false;
-      return Math.abs((x - mz.x) * dy - (y - mz.y) * dx) < r + 3;
-    };
+    const inLine = this.beamFrom(mz, p.aim, 600, 3);
     for (const e of this.enemies) {
       if (e.dead || e.spawnT > 0) continue;
       if (inLine(e.x, e.y, e.r)) this.damageEnemy(e, dmg, { dk: "rail", crit, critMul: mul, knock: 120, dirX: dx, dirY: dy });
@@ -1549,6 +1356,7 @@ export class Engine {
     const x2 = mz.x + dx * 600;
     const y2 = mz.y + dy * 600;
     this.effects.push({ t: "beam", x1: mz.x, y1: mz.y, x2, y2, life: 0.3, dur: 0.3, color: "#ffe14a", size: 3 });
+    this.effects.push({ t: "flash", x: mz.x, y: mz.y, life: 0.1, dur: 0.1, size: 9, color: w.glow });
     for (let i = 0; i < 30; i++) {
       const t = rand(0, 400);
       this.addP(mz.x + dx * t, mz.y + dy * t, rand(-20, 20), rand(-20, 20), 0.4, pick(["#ffe14a", "#ffffff"]), 1, 3);
@@ -1559,25 +1367,26 @@ export class Engine {
     if (s.ammo <= 0) this.switchWeapon("pistol");
   }
 
-  private chainLightning(dmg: number, crit: boolean, mul: number, tier: number) {
+  /** Best enemy roughly in the direction being aimed: close to the line, then close to the hero. */
+  private targetAhead(range: number, cone: number): Enemy | null {
     const p = this.player;
-    const mz = this.muzzle();
     let best: Enemy | null = null;
     let bestScore = Infinity;
     for (const e of this.enemies) {
       if (e.dead || e.spawnT > 0) continue;
-      const dx = e.x - p.x;
-      const dy = e.y - p.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 150) continue;
-      const ad = Math.abs(angDiff(Math.atan2(dy, dx), p.aim));
-      if (ad > 0.7) continue;
-      const sc = d + ad * 60;
-      if (sc < bestScore) {
-        bestScore = sc;
-        best = e;
-      }
+      const d = Math.hypot(e.x - p.x, e.y - p.y);
+      const off = Math.abs(angDiff(Math.atan2(e.y - p.y, e.x - p.x), p.aim));
+      if (d > range || off > cone || d + off * 60 >= bestScore) continue;
+      bestScore = d + off * 60;
+      best = e;
     }
+    return best;
+  }
+
+  private chainLightning(dmg: number, crit: boolean, mul: number, tier: number) {
+    const p = this.player;
+    const mz = this.muzzle();
+    const best = this.targetAhead(150, 0.7);
     const pts: [number, number][] = [[mz.x, mz.y]];
     if (!best) {
       pts.push([mz.x + Math.cos(p.aim) * 50, mz.y + Math.sin(p.aim) * 50]);
@@ -1636,18 +1445,23 @@ export class Engine {
       if (d > radius + 5 || Math.abs(angDiff(Math.atan2(dy, dx), p.aim)) > arc + 0.25) continue;
       b.dead = true;
       deflected++;
-      const sp = Math.hypot(b.vx, b.vy) * 1.6 + 60;
-      this.shots.push({
-        kind: "reflect", x: b.x, y: b.y, vx: Math.cos(p.aim) * sp, vy: Math.sin(p.aim) * sp, r: 2,
-        life: 1.2, max: 1.2, dmg: Math.max(3, dmg * 0.7), dk: "melee", pierce: 0, bounces: 0, hit: new Map(),
-        crit: false, critMul: 1, knock: 60, color: "#ffe36b", spin: 0, dead: false,
-      });
+      this.reflectShot(b, p.aim, Math.max(3, dmg * 0.7));
       this.burst(b.x, b.y, "#ffe36b", 4, 40);
     }
     if (deflected) {
       this.sfx.play("block");
       this.addText("DEFLECT", p.x, p.y - 14, "#ffe36b", 6);
     }
+  }
+
+  /** Sends an enemy bullet back as one of ours. */
+  private reflectShot(b: EShot, angle: number, dmg: number) {
+    const speed = Math.hypot(b.vx, b.vy) * 1.6 + 60;
+    this.shots.push({
+      kind: "reflect", x: b.x, y: b.y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, r: 2,
+      life: 1.2, max: 1.2, dmg, dk: "melee", pierce: 0, bounces: 0, hit: new Map(),
+      crit: false, critMul: 1, knock: 60, color: "#ffe36b", spin: 0, dead: false,
+    });
   }
 
   /* ------------------------------ Shots ------------------------------ */
@@ -1673,77 +1487,25 @@ export class Engine {
         this.addP(s.x, s.y, rand(-6, 6), rand(-6, 6), 0.25, "#7dff6b", 1, 2);
       } else if (s.kind === "shard" && Math.random() < 0.4) {
         this.addP(s.x, s.y, 0, 0, 0.2, "#e3f8ff", 1, 0);
-      } else if (s.kind === "disc") {
-        // Boomerang: outbound until out of steam, then curves back home.
-        s.dist = (s.dist ?? 0) + Math.hypot(s.vx, s.vy) * dt;
-        if (s.phase === 1 && s.dist > 150) s.phase = -1;
-        if (s.phase === -1) {
-          const dx = this.player.x - s.x;
-          const dy = this.player.y - s.y;
-          const d = Math.hypot(dx, dy) || 1;
-          const steer = Math.min(1, dt * 7);
-          s.vx += (dx / d) * 900 * steer;
-          s.vy += (dy / d) * 900 * steer;
-          const sp = Math.hypot(s.vx, s.vy) || 1;
-          s.vx = (s.vx / sp) * 205;
-          s.vy = (s.vy / sp) * 205;
-          if (d < 10) {
-            s.dead = true;
-            break;
-          }
-        }
-        s.hit.clear();
-        if (Math.random() < 0.5) this.addP(s.x, s.y, rand(-8, 8), rand(-8, 8), 0.2, "#4fe0ff", 1, 2);
       } else if (s.kind === "grenade") {
-        s.vx *= 1 - Math.min(1, dt * 1.3);
-        s.vy *= 1 - Math.min(1, dt * 1.3);
-        if (Math.random() < 0.6) this.addP(s.x, s.y, rand(-10, 10), rand(-10, 4), 0.3, "#9aa4b8", 2, 2);
-      } else if (s.kind === "mini") {
-        s.vx *= 1 - Math.min(1, dt * 2.4);
-        s.vy *= 1 - Math.min(1, dt * 2.4);
-        s.spin += dt * 12;
-      } else if (s.kind === "blob") {
-        if (Math.random() < 0.45) this.addP(s.x, s.y, rand(-14, 14), rand(-14, 14), 0.3, "#a8ff3d", 1, 3);
-      } else if (s.kind === "mirror") {
-        if (Math.random() < 0.7) this.addP(s.x, s.y, 0, 0, 0.18, "#7dfcff", 2, 0);
-      } else if (s.kind === "arrow") {
-        if (Math.random() < 0.6) this.addP(s.x, s.y, -s.vx * 0.08, -s.vy * 0.08, 0.22, "#ffd166", 1, 2);
-      } else if (s.kind === "star") {
-        // Homing star-shard: bends toward the nearest living enemy.
-        s.dist = (s.dist ?? 0) + 1;
-        const t = this.nearestEnemy(s.x, s.y, 150);
-        if (t) {
-          const dx = t.x - s.x;
-          const dy = t.y - s.y;
-          const d = Math.hypot(dx, dy) || 1;
-          s.vx += (dx / d) * 480 * dt;
-          s.vy += (dy / d) * 480 * dt;
-          const sp = Math.hypot(s.vx, s.vy) || 1;
-          const cap = 190;
-          if (sp > cap) {
-            s.vx = (s.vx / sp) * cap;
-            s.vy = (s.vy / sp) * cap;
-          }
-        }
-        if (Math.random() < 0.7) this.addP(s.x, s.y, rand(-10, 10), rand(-10, 10), 0.2, "#fff4cf", 1, 2);
-      } else if (s.kind === "hammer") {
-        s.r += dt * 130;
-        s.hit.clear();
+        s.vx *= 1 - Math.min(1, dt * 1.4);
+        s.vy *= 1 - Math.min(1, dt * 1.4);
+        if (Math.random() < 0.35) this.addP(s.x, s.y, 0, -10, 0.3, "#9bd14b", 1, 0);
+      } else if (s.kind === "missile") {
+        this.steerMissile(s, dt);
       }
       s.x += s.vx * dt;
       s.y += s.vy * dt;
 
       const out = s.x < A.x || s.x > AR || s.y < A.y || s.y > AB;
-      const canBounce = (s.kind === "saw" || s.kind === "mirror" || s.kind === "mini" || s.kind === "disc") && s.bounces > 0;
       if (out) {
-        if (canBounce) {
+        if ((s.kind === "saw" || s.kind === "grenade") && s.bounces > 0) {
           if (s.x < A.x || s.x > AR) s.vx = -s.vx;
           if (s.y < A.y || s.y > AB) s.vy = -s.vy;
           s.x = clamp(s.x, A.x, AR);
           s.y = clamp(s.y, A.y, AB);
           s.bounces--;
-          s.hit.clear();
-          this.burst(s.x, s.y, s.kind === "mirror" ? "#7dfcff" : "#ffffff", 5, 50);
+          this.burst(s.x, s.y, "#ffffff", 5, 50);
           this.sfx.play("block");
         } else {
           s.x = clamp(s.x, A.x, AR);
@@ -1760,11 +1522,11 @@ export class Engine {
       for (const c of this.crates) {
         if (c.dead) continue;
         if (Math.hypot(c.x - s.x, c.y - s.y) < c.r + s.r) {
-        if (s.kind === "rocket" || s.kind === "orb" || s.kind === "grenade" || s.kind === "mini") {
-          this.endShot(s);
-          break;
-        }
-        if (s.hit.has(-c.id)) continue;
+          if (EXPLOSIVE.has(s.kind)) {
+            this.endShot(s);
+            break;
+          }
+          if (s.hit.has(-c.id)) continue;
           s.hit.set(-c.id, this.elapsed);
           this.damageCrate(c, s.dmg);
           if (s.kind !== "saw" && s.kind !== "flame") {
@@ -1783,7 +1545,7 @@ export class Engine {
         if (dx * dx + dy * dy > rr * rr) continue;
         const prev = s.hit.get(e.id);
         if (prev !== undefined && !(s.kind === "saw" && this.elapsed - prev > 0.35)) continue;
-        if (s.kind === "rocket" || s.kind === "orb" || s.kind === "grenade" || s.kind === "mini") {
+        if (EXPLOSIVE.has(s.kind)) {
           this.endShot(s);
           break;
         }
@@ -1809,6 +1571,10 @@ export class Engine {
           e.burn = 2.5;
           e.burnDps = Math.max(e.burnDps, s.dmg * 3.5);
         }
+        if (s.kind === "needle") {
+          e.poison = 3;
+          e.poisonDps = Math.min(s.dmg * 6, e.poisonDps + s.dmg * 0.6);
+        }
         if (s.pierce > 0) s.pierce--;
         else {
           s.dead = true;
@@ -1819,54 +1585,30 @@ export class Engine {
     this.shots = this.shots.filter((s) => !s.dead);
   }
 
+  private steerMissile(s: Shot, dt: number) {
+    const target = this.nearestEnemy(s.x, s.y, 160);
+    const heading = Math.atan2(s.vy, s.vx);
+    // Fly straight for a moment first, so the three fan out before they turn.
+    const turn = target && s.max - s.life > 0.14 ? clamp(angDiff(Math.atan2(target.y - s.y, target.x - s.x), heading), -7 * dt, 7 * dt) : 0;
+    const speed = Math.min(230, Math.hypot(s.vx, s.vy) + 170 * dt);
+    s.vx = Math.cos(heading + turn) * speed;
+    s.vy = Math.sin(heading + turn) * speed;
+    if (Math.random() < 0.7) this.addP(s.x, s.y, rand(-5, 5), rand(-5, 5), 0.35, pick(["#5a5f73", "#80869a", "#ff6fa8"]), 2, 2);
+  }
+
   private endShot(s: Shot) {
     if (s.dead) return;
     s.dead = true;
     if (s.kind === "rocket") {
       const tier = this.inv.rocket.tier;
       this.explosion(s.x, s.y, 32 + tier * 3, s.dmg, { crit: s.crit, critMul: s.critMul });
+    } else if (s.kind === "grenade") {
+      this.explosion(s.x, s.y, 26 + this.inv.grenade.tier * 3, s.dmg, { crit: s.crit, critMul: s.critMul });
+    } else if (s.kind === "missile") {
+      this.explosion(s.x, s.y, 15 + this.inv.swarm.tier * 2, s.dmg, { crit: s.crit, critMul: s.critMul });
     } else if (s.kind === "orb") {
       this.holes.push({ x: s.x, y: s.y, life: 1.4, max: 1.4, dmg: s.dmg, tick: 0, crit: s.crit, critMul: s.critMul });
       this.sfx.play("blackhole");
-    } else if (s.kind === "grenade") {
-      // Cluster Mortar: shell splits into five bouncing bomblets.
-      const tier = this.inv.mortar.tier;
-      const n = 5;
-      for (let i = 0; i < n; i++) {
-        const a = (i / n) * TAU + rand(-0.2, 0.2);
-        const sp = rand(70, 120);
-        this.shots.push({
-          kind: "mini", x: s.x, y: s.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, r: 2.5,
-          life: 1.5, max: 1.5, dmg: s.dmg * 0.62 * (1 + 0.18 * (tier - 1)), dk: "explosive",
-          pierce: 0, bounces: 1, hit: new Map(), crit: s.crit, critMul: s.critMul,
-          knock: 90, color: "#d9ff5c", spin: rand(0, TAU), dead: false, dist: 0,
-        });
-      }
-      this.effects.push({ t: "flash", x: s.x, y: s.y, life: 0.07, dur: 0.07, size: 7, color: "#d9ff5c" });
-      this.sfx.play("explosion");
-      this.shake = Math.max(this.shake, 2);
-    } else if (s.kind === "blob") {
-      // Acid Sprayer: leave a sizzling puddle that shreds armored foes.
-      this.hazards.push({
-        kind: "toxic", id: this.nextId++, x: s.x, y: s.y, r: 10, hp: 99, maxHp: 99,
-        life: 4.5, max: 4.5, fuse: 0, armed: true, dead: false, flash: 0, seed: rand(0, TAU),
-      });
-      this.burst(s.x, s.y, "#a8ff3d", 4, 25);
-    } else if (s.kind === "arrow") {
-      // Singularity Bow: burst into homing star-shards.
-      const tier = this.inv.bow.tier;
-      const n = 6 + tier * 2;
-      for (let i = 0; i < n; i++) {
-        const a = (i / n) * TAU + rand(-0.25, 0.25);
-        this.shots.push({
-          kind: "star", x: s.x, y: s.y, vx: Math.cos(a) * 120, vy: Math.sin(a) * 120, r: 2,
-          life: 1.8, max: 1.8, dmg: s.dmg * 0.45 * (1 + 0.2 * (tier - 1)), dk: "plasma",
-          pierce: 0, bounces: 0, hit: new Map(), crit: s.crit, critMul: s.critMul,
-          knock: 30, color: "#ffd166", spin: rand(0, TAU), dead: false, dist: 0,
-        });
-      }
-      this.effects.push({ t: "ring", x: s.x, y: s.y, r: 4, max: 30, life: 0.3, dur: 0.3, color: "#ffd166" });
-      this.sfx.play("plasma");
     } else if (s.kind !== "flame") {
       this.burst(s.x, s.y, s.color, 3, 30);
     }
@@ -1879,184 +1621,25 @@ export class Engine {
       b.life -= dt;
       b.x += b.vx * dt;
       b.y += b.vy * dt;
-      // Aegis Barrier Wall stops enemy fire (but not the player's own shots).
-      if (this.barrier.t > 0 && Math.abs(b.y - this.barrier.y) < 5) {
-        b.dead = true;
-        this.burst(b.x, b.y, "#ffd34d", 5, 40);
-        this.sfx.play("block");
-        continue;
-      }
       if (b.life <= 0 || b.x < A.x - 4 || b.x > AR + 4 || b.y < A.y - 4 || b.y > AB + 4) {
         b.dead = true;
         continue;
       }
       const rr = p.r + b.r;
-      if ((p.x - b.x) ** 2 + (p.y - b.y) ** 2 < rr * rr) {
+      const gapSq = (p.x - b.x) ** 2 + (p.y - b.y) ** 2;
+      if (p.barrier > 0 && gapSq < BARRIER_RADIUS ** 2) {
+        b.dead = true;
+        this.reflectShot(b, Math.atan2(b.y - p.y, b.x - p.x), 5 * this.stats.dmg);
+        this.sfx.play("block");
+        continue;
+      }
+      if (gapSq < rr * rr) {
         if (p.phase > 0) continue;
         b.dead = true;
         this.hurtPlayer(b.dmg);
       }
     }
     this.eShots = this.eShots.filter((b) => !b.dead);
-  }
-
-  /** Damages a destructible hazard; barrels chain-detonate. */
-  private hurtHazard(h: Hazard, dmg: number) {
-    if (h.dead || h.maxHp <= 1) return;
-    h.hp -= dmg;
-    h.flash = 0.08;
-    if (h.hp > 0) return;
-    h.dead = true;
-    if (h.kind === "barrel") {
-      this.explosion(h.x, h.y, 40, 11, { playerDmg: 12, enemyDmg: 11 });
-      // Chain reaction into neighbouring barrels.
-      for (const o of this.hazards) {
-        if (o !== h && !o.dead && o.kind === "barrel" && Math.hypot(o.x - h.x, o.y - h.y) < 60) {
-          o.hp = 0;
-          o.dead = true;
-        }
-      }
-    } else if (h.kind === "icepillar") {
-      for (let i = 0; i < 14; i++) {
-        const a = rand(0, TAU);
-        this.addP(h.x, h.y, Math.cos(a) * rand(20, 70), Math.sin(a) * rand(20, 70), rand(0.3, 0.7), "#bfefff", 2, 3);
-      }
-      this.sfx.play("freeze");
-    } else if (h.kind === "glass") {
-      for (let i = 0; i < 14; i++) {
-        const a = rand(0, TAU);
-        this.addP(h.x, h.y, Math.cos(a) * rand(20, 70), Math.sin(a) * rand(20, 70), rand(0.25, 0.55), "#cfd8ff", 2, 3);
-      }
-      this.sfx.play("block");
-    }
-    this.addScore(20);
-  }
-
-  /** Advances stage hazards and applies their gameplay effects. */
-  private updateHazards(dt: number) {
-    const p = this.player;
-    const immune = this.character === "viper";
-    for (const h of this.hazards) {
-      h.flash = Math.max(0, h.flash - dt);
-      if (h.max > 0) {
-        h.life -= dt;
-        if (h.life <= 0) h.dead = true;
-      }
-      if (h.kind === "icicle" && !h.dead) {
-        h.fuse -= dt;
-        if (h.fuse <= 0.8 && !h.armed) h.armed = true;
-        if (h.fuse <= 0) {
-          h.dead = true;
-          // Icicle lands: damages anything standing beneath it.
-          for (const e of this.enemies) {
-            if (e.dead || e.spawnT > 0) continue;
-            if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + 12) {
-              this.damageEnemy(e, 6, { dk: "cryo", knock: 60, dirX: 0, dirY: 1 });
-              e.freeze = Math.max(e.freeze, 0.6);
-            }
-          }
-          if (Math.hypot(p.x - h.x, p.y - h.y) < p.r + 12) this.hurtPlayer(10);
-          for (let i = 0; i < 12; i++) {
-            this.addP(h.x + rand(-6, 6), h.y, rand(-25, 25), rand(10, 60), 0.4, "#bfefff", 2, 3);
-          }
-          this.effects.push({ t: "flash", x: h.x, y: h.y, life: 0.07, dur: 0.07, size: 6, color: "#c6f4ff" });
-          this.sfx.play("freeze");
-          continue;
-        }
-      }
-      if (h.kind === "vent" && !h.dead) {
-        h.fuse -= dt;
-        if (h.fuse <= 0.7 && !h.armed) {
-          h.armed = true;
-          this.sfx.play("fuse");
-        }
-        if (h.fuse <= 0) {
-          h.armed = false;
-          h.fuse = rand(3.5, 7);
-          // Eruption: lava column burns everything on the vent.
-          for (const e of this.enemies) {
-            if (e.dead || e.spawnT > 0) continue;
-            if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + h.r) this.damageEnemy(e, 9, { dk: "fire", knock: 50, dirX: 0, dirY: -1 });
-          }
-          if (Math.hypot(p.x - h.x, p.y - h.y) < p.r + h.r && !immune) this.hurtPlayer(14);
-          for (let i = 0; i < 26; i++) {
-            this.addP(h.x + rand(-6, 6), h.y + rand(-4, 4), rand(-40, 40), rand(-160, -70), rand(0.4, 0.9), pick(["#ff7a2f", "#ffd34d", "#ff3b2f"]), pick([1, 2, 3]), 2);
-          }
-          this.effects.push({ t: "ring", x: h.x, y: h.y, r: 4, max: h.r + 8, life: 0.35, dur: 0.35, color: "#ff7a2f" });
-          this.shake = Math.max(this.shake, 3);
-          this.sfx.play("explosion");
-        }
-        continue;
-      }
-      if (h.kind === "toxic" && !h.dead) {
-        const inPuddle = Math.hypot(p.x - h.x, p.y - h.y) < h.r;
-        if (inPuddle && !immune) {
-          p.speed = p.baseSpeed * this.stats.speed * 0.55;
-          this.hurtPlayer(1.2 * dt * 10, true);
-          if (Math.random() < 0.14) this.addP(p.x, p.y - 6, 0, -20, 0.4, "#a8ff3d", 1, 2);
-        } else if (inPuddle) {
-          p.speed = p.baseSpeed * this.stats.speed * 0.85;
-        }
-        for (const e of this.enemies) {
-          if (e.dead || e.spawnT > 0) continue;
-          if (Math.hypot(e.x - h.x, e.y - h.y) < e.r + h.r * 0.8) {
-            e.slow = Math.max(e.slow, 0.35);
-            if (e.kind !== "boss") {
-              this.damageEnemy(e, 1.6 * dt, { dk: "acid", silent: true });
-              e.burn = Math.max(e.burn, 0.2);
-              e.burnDps = Math.max(e.burnDps, 1.4);
-            }
-          }
-        }
-        continue;
-      }
-    }
-    this.hazards = this.hazards.filter((h) => !h.dead);
-    // Wind gusts push projectiles on Skyline Spire.
-    const def = STAGE_BY_ID[this.stage];
-    if (def.wind > 0) {
-      this.windPhase += dt;
-      const gust = Math.sin(this.windPhase * 0.7) * def.wind;
-      for (const s of this.shots) {
-        if (s.kind === "hammer" || s.kind === "orb") continue;
-        s.vx += gust * 26 * dt;
-        s.vy += gust * 9 * dt;
-      }
-      for (const b of this.eShots) {
-        b.vx += gust * 22 * dt;
-        b.vy += gust * 8 * dt;
-      }
-    }
-    if (this.stage === "voidrift" && Math.random() < dt * 0.6) {
-      this.hazards.push({
-        kind: "well", id: this.nextId++, x: rand(A.x + 40, AR - 40), y: rand(A.y + 40, AB - 40),
-        r: 34, hp: 0, maxHp: 0, life: rand(4, 7), max: 6, fuse: 0, armed: true, dead: false, flash: 0, seed: rand(0, TAU),
-      });
-    }
-    for (const h of this.hazards) {
-      if (h.kind !== "well") continue;
-      const pull = Math.min(1, h.life / h.max);
-      for (const e of this.enemies) {
-        if (e.dead || e.spawnT > 0) continue;
-        const dx = h.x - e.x;
-        const dy = h.y - e.y;
-        const d = Math.hypot(dx, dy);
-        if (d < h.r * 2.2 && d > 2) {
-          const f = (1 - d / (h.r * 2.2)) * 120 * pull;
-          e.x += (dx / d) * f * dt;
-          e.y += (dy / d) * f * dt;
-        }
-      }
-      for (const b of this.eShots) {
-        const dx = h.x - b.x;
-        const dy = h.y - b.y;
-        const d = Math.hypot(dx, dy);
-        if (d < h.r * 2 && d > 2) {
-          b.vx += (dx / d) * 140 * pull * dt;
-          b.vy += (dy / d) * 140 * pull * dt;
-        }
-      }
-    }
   }
 
   private updateHoles(dt: number) {
@@ -2145,6 +1728,8 @@ export class Engine {
       }
     }
     let final = amount * (o.crit ? o.critMul ?? 2 : 1) * (e.freeze > 0 ? 1.25 : 1);
+    if (this.character === "razor" && e.hp < e.maxHp / 2) final *= 1.35;
+    if (this.character === "glace" && !o.silent) e.slow = Math.max(e.slow, 0.9);
     if (e.shieldHp > 0) {
       const absorb = Math.min(e.shieldHp, final);
       e.shieldHp -= absorb;
@@ -2179,7 +1764,7 @@ export class Engine {
 
   private explosion(
     x: number, y: number, radius: number, dmg: number,
-    o: { crit?: boolean; critMul?: number; playerDmg?: number; palette?: "fire" | "void"; enemyDmg?: number } = {},
+    o: { crit?: boolean; critMul?: number; playerDmg?: number; palette?: keyof typeof BLAST_COLORS; enemyDmg?: number } = {},
   ) {
     const enemyDmg = o.enemyDmg ?? dmg;
     for (const e of this.enemies) {
@@ -2192,7 +1777,7 @@ export class Engine {
     }
     for (const c of this.crates) if (!c.dead && Math.hypot(c.x - x, c.y - y) < radius + c.r) this.damageCrate(c, enemyDmg);
     if (o.playerDmg && Math.hypot(this.player.x - x, this.player.y - y) < radius + this.player.r) this.hurtPlayer(o.playerDmg);
-    const cols = o.palette === "void" ? ["#a35cff", "#f0d9ff", "#4a1d9e", "#ffffff"] : ["#ffd34d", "#ff7a2f", "#ff3b2f", "#fff1a8"];
+    const cols = BLAST_COLORS[o.palette ?? "fire"];
     for (let i = 0; i < Math.min(40, radius * 0.9); i++) {
       const a = rand(0, TAU);
       const sp = rand(20, radius * 3.2);
@@ -2226,7 +1811,7 @@ export class Engine {
     }
     this.addScore(50);
     this.sfx.play("block");
-    if (Math.random() < 0.42) this.dropPickup("weapon", c.x, c.y, this.rollWeapon(this.wave >= 4));
+    if (Math.random() < 0.42) this.dropPickup("weapon", c.x, c.y, this.rollWeapon(this.level >= 4));
     else this.dropPickup(pick(["health", "ammo", "shield", "ammo"]), c.x, c.y);
   }
 
@@ -2240,7 +1825,7 @@ export class Engine {
       this.comboTimer = 2.6;
       this.maxCombo = Math.max(this.maxCombo, this.streak);
       const mult = this.comboMult();
-      const pts = Math.round((e.points + (this.wave - 1) * 10) * mult);
+      const pts = Math.round((e.points + (this.level - 1) * 10) * mult);
       this.addScore(pts);
       this.addText(`+${pts}`, e.x, e.y - e.r - 12, "#ffd34d", 6);
       if (mult > prevMult) {
@@ -2248,6 +1833,7 @@ export class Engine {
         this.sfx.play("pickup");
       }
     }
+    if (this.character === "nova") this.player.abilityCd = Math.max(0, this.player.abilityCd - 0.5);
     if (this.stats.vamp > 0) this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.stats.vamp);
 
     const colors: Record<EnemyKind, string> = {
@@ -2304,7 +1890,7 @@ export class Engine {
   /* ------------------------------ Pickups ------------------------------ */
 
   private rollWeapon(allowLegendary: boolean): WeaponId {
-    const w = this.wave;
+    const w = this.level;
     const table: [Rarity, number][] = [
       ["common", 40],
       ["rare", 30 + w * 1.5],
@@ -2389,6 +1975,7 @@ export class Engine {
     } else if (k.weapon) {
       const w = WEAPON_BY_ID[k.weapon];
       const s = this.inv[k.weapon];
+      recordFound(k.weapon);
       const color = RARITY[w.rarity].color;
       if (!s.owned) {
         s.owned = true;
@@ -2416,7 +2003,7 @@ export class Engine {
 
   private makeEnemy(kind: EnemyKind, x: number, y: number, elite: boolean): Enemy {
     const b = ENEMY_BASE[kind];
-    const w = this.wave;
+    const w = this.level;
     const hpMul = kind === "boss" ? 1 + (w / 5 - 1) * 0.7 : 1 + (w - 1) * 0.14;
     const spdMul = 1 + Math.min(0.4, (w - 1) * 0.025);
     const dmgMul = 1 + (w - 1) * 0.04;
@@ -2426,7 +2013,7 @@ export class Engine {
       speed: b.speed * spdMul * rand(0.92, 1.08), dmg: Math.round(b.dmg * dmgMul * (elite ? 1.2 : 1)),
       points: b.points * (elite ? 3 : 1), elite, age: 0, spawnT: 0.45, flash: 0,
       atkCd: rand(1, 2.2), tele: 0, teleMax: 0, teleKind: "", aimA: 0, facing: Math.atan2(this.player.y - y, this.player.x - x),
-      slow: 0, freeze: 0, chill: 0, burn: 0, burnDps: 0, dotAcc: 0, dotT: 0.45, kx: 0, ky: 0,
+      slow: 0, freeze: 0, chill: 0, burn: 0, burnDps: 0, poison: 0, poisonDps: 0, dotAcc: 0, dotT: 0.45, kx: 0, ky: 0,
       strafe: Math.random() < 0.5 ? -1 : 1, fuse: 0, dist: 999, phase: 1, summonCd: 4, beamA: 0, beamT: 0, beamDir: 1,
       spiralN: 0, spiralT: 0, spiralA: 0, pattern: 0, shieldHp: 0, contactCd: 0, tpCd: rand(2, 3.5), dashT: 0,
       links: [], dead: false,
@@ -2451,8 +2038,8 @@ export class Engine {
 
   private spawnEnemy(kind: EnemyKind, x?: number, y?: number) {
     const pt = x !== undefined && y !== undefined ? { x, y } : this.edgePoint();
-    const canElite = !["mini", "runner", "boss"].includes(kind) && this.wave >= 2;
-    const elite = canElite && Math.random() < Math.min(0.22, 0.04 + this.wave * 0.015);
+    const canElite = !["mini", "runner", "boss"].includes(kind) && this.level >= 2;
+    const elite = canElite && Math.random() < Math.min(0.22, 0.04 + this.level * 0.015);
     const e = this.makeEnemy(kind, pt.x, pt.y, elite);
     this.enemies.push(e);
     this.burst(pt.x, pt.y, kind === "boss" ? "#ff3355" : "#4ff0ff", 6, 30);
@@ -2460,13 +2047,14 @@ export class Engine {
   }
 
   private pickKind(): EnemyKind {
-    const w = this.wave;
+    const w = this.level;
     const supports = this.enemies.filter((e) => e.kind === "support").length;
     const table: [EnemyKind, number][] = [
       ["grunt", 10], ["runner", 7], ["splitter", w >= 2 ? 5 : 0], ["sniper", w >= 3 ? 4 : 0],
       ["bomber", w >= 3 ? 4 : 0], ["brute", w >= 4 ? 3.5 : 0], ["support", w >= 6 && supports < 2 ? 2.2 : 0],
       ["mage", w >= 7 ? 3 : 0],
     ];
+    for (const entry of table) entry[1] *= this.stage.mix[entry[0]] ?? 1;
     const total = table.reduce((s, t) => s + t[1], 0);
     let roll = Math.random() * total;
     for (const [k, wgt] of table) {
@@ -2490,16 +2078,16 @@ export class Engine {
     }
     if (this.spawned >= this.toSpawn) return;
     this.spawnTimer -= dt;
-    const cap = Math.min(18, 5 + this.wave);
+    const cap = Math.min(18, 5 + this.level);
     if (this.spawnTimer <= 0 && this.enemies.length < cap) {
       const kind = this.pickKind();
       if (kind === "runner") {
         const pt = this.edgePoint();
-        const n = 3 + (this.wave > 5 ? 1 : 0);
+        const n = 3 + (this.level > 5 ? 1 : 0);
         for (let i = 0; i < n; i++) this.spawnEnemy("runner", clamp(pt.x + rand(-12, 12), A.x + 6, AR - 6), clamp(pt.y + rand(-12, 12), A.y + 6, AB - 6));
       } else this.spawnEnemy(kind);
       this.spawned++;
-      this.spawnTimer = Math.max(0.3, 1.05 - this.wave * 0.04) * rand(0.75, 1.25);
+      this.spawnTimer = Math.max(0.3, 1.05 - this.level * 0.04) * rand(0.75, 1.25);
       if (this.spawned === Math.floor(this.toSpawn / 2) && Math.random() < 0.5) this.spawnCrate();
     }
   }
@@ -2524,6 +2112,13 @@ export class Engine {
         this.damageEnemy(e, e.burnDps * dt, { dk: "fire", silent: true });
         if (Math.random() < 0.35) this.addP(e.x + rand(-e.r, e.r), e.y + rand(-e.r, e.r), 0, rand(-25, -10), 0.35, pick(["#ff7a2f", "#ffd34d"]), 1, 1);
         if (e.burn <= 0) e.burnDps = 0;
+        if (e.dead) continue;
+      }
+      if (e.poison > 0) {
+        e.poison -= dt;
+        this.damageEnemy(e, e.poisonDps * dt, { dk: "toxin", silent: true });
+        if (Math.random() < 0.25) this.addP(e.x + rand(-e.r, e.r), e.y + rand(-e.r, e.r), 0, rand(-18, -6), 0.4, "#3dffb0", 1, 1);
+        if (e.poison <= 0) e.poisonDps = 0;
         if (e.dead) continue;
       }
       e.dotT -= dt;
@@ -2557,15 +2152,24 @@ export class Engine {
       switch (e.kind) {
         case "grunt":
         case "splitter":
-          mx = nx; my = ny;
-          break;
         case "runner":
-        case "mini": {
-          const wob = Math.sin(e.age * 6 + e.id) * 0.5;
-          mx = nx * Math.cos(wob) - ny * Math.sin(wob);
-          my = nx * Math.sin(wob) + ny * Math.cos(wob);
+        case "mini":
+          // Flash white, then lunge. Touching these only hurts during the lunge, so there is always a warning.
+          if (e.dashT > 0) {
+            e.dashT -= dt;
+            mx = nx * 2.6; my = ny * 2.6;
+            if (e.dashT <= 0) e.contactCd = Math.max(e.contactCd, 0.4);
+          } else if (e.tele > 0) {
+            e.tele -= dt;
+            mx = nx * 0.25; my = ny * 0.25;
+            if (e.tele <= 0) e.dashT = 0.2;
+          } else {
+            const wob = e.kind === "runner" || e.kind === "mini" ? Math.sin(e.age * 6 + e.id) * 0.5 : 0;
+            mx = nx * Math.cos(wob) - ny * Math.sin(wob);
+            my = nx * Math.sin(wob) + ny * Math.cos(wob);
+            if (d < p.r + e.r + 9 && e.contactCd <= 0) e.tele = e.teleMax = 0.24;
+          }
           break;
-        }
         case "sniper":
           if (e.tele > 0) {
             e.tele -= dt;
@@ -2573,7 +2177,7 @@ export class Engine {
             if (e.tele <= 0) {
               this.fireEShot(e.x, e.y, e.aimA, 220, e.dmg, "#ff3355", 2);
               this.sfx.play("enemyShot");
-              e.atkCd = Math.max(1, rand(1.7, 2.5) - this.wave * 0.03);
+              e.atkCd = Math.max(1, rand(1.7, 2.5) - this.level * 0.03);
             }
           } else {
             if (d < 110) { mx = -nx; my = -ny; }
@@ -2632,7 +2236,7 @@ export class Engine {
               if (e.teleKind === "tp") this.teleport(e);
               else {
                 const a = Math.atan2(dy, dx);
-                for (let i = 0; i < 5; i++) this.fireEShot(e.x, e.y, a + (i - 2) * 0.22, 80 + this.wave, e.dmg, "#ff5cf0", 2.5);
+                for (let i = 0; i < 5; i++) this.fireEShot(e.x, e.y, a + (i - 2) * 0.22, 80 + this.level, e.dmg, "#ff5cf0", 2.5);
                 this.sfx.play("enemyShot");
               }
             }
@@ -2682,7 +2286,8 @@ export class Engine {
       e.y += my * spd * dt;
       this.clampEnemy(e);
 
-      if (e.kind !== "sniper" && e.kind !== "bomber" && d < p.r + e.r + 1 && e.contactCd <= 0 && p.phase <= 0) {
+      const canTouch = e.kind !== "sniper" && e.kind !== "bomber" && (!MELEE.has(e.kind) || e.dashT > 0);
+      if (canTouch && d < p.r + e.r + 1 && e.contactCd <= 0 && p.phase <= 0) {
         this.hurtPlayer(e.dmg);
         e.contactCd = 0.85;
         e.x -= nx * 4;
@@ -2802,9 +2407,7 @@ export class Engine {
     else { ext._mx = -ny * e.strafe * 0.6; ext._my = nx * e.strafe * 0.6; }
     e.atkCd -= dt;
     if (e.atkCd <= 0) {
-      const p1 = ["ring", "burst", "ring", "spiral"];
-      const p2 = ["beam", "ring", "summon", "burst", "beam", "spiral"];
-      const list = e.phase === 1 ? p1 : p2;
+      const list = this.stage.attacks[e.phase === 1 ? 0 : 1];
       e.teleKind = list[e.pattern % list.length];
       e.pattern++;
       e.tele = e.teleKind === "beam" ? 0.9 : 0.55;
@@ -2820,7 +2423,7 @@ export class Engine {
   private bossAttack(e: Enemy) {
     const p = this.player;
     const a = Math.atan2(p.y - e.y, p.x - e.x);
-    const sp = 70 + this.wave;
+    const sp = 70 + this.level;
     switch (e.teleKind) {
       case "ring": {
         const n = e.phase === 2 ? 20 : 14;
@@ -2862,31 +2465,15 @@ export class Engine {
     if (this.status !== "playing") return;
     if (this.clearTimer >= 0) {
       this.clearTimer -= dt;
-      if (this.clearTimer < 0) this.openUpgrades();
+      if (this.clearTimer >= 0) return;
+      if (this.stage.waves && this.wave >= this.stage.waves) this.finish(true);
+      else this.openUpgrades();
       return;
     }
     if (this.spawned >= this.toSpawn && this.bossPending <= 0 && this.enemies.length === 0 && this.queue.length === 0) {
-      const bonus = this.wave * 300;
+      const bonus = this.level * 300;
       this.addScore(bonus);
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 10);
-      // Campaign: beating the boss wave clears the whole stage.
-      const wasBoss = this.wave % WAVES_PER_STAGE === 0;
-      if (!this.endless && wasBoss) {
-        this.stageCleared = true;
-        const idx = STAGES.findIndex((s) => s.id === this.stage);
-        const next = STAGES[idx + 1];
-        if (next && !this.unlocked.includes(next.id)) {
-          this.unlocked.push(next.id);
-          writeStore("xywar-unlocked", this.unlocked.length >= STAGES.length ? "all" : this.unlocked[this.unlocked.length - 1]);
-        }
-        this.setBanner(`${STAGE_BY_ID[this.stage].name} CLEARED`, next ? `UNLOCKED: ${next.name}` : "ALL STAGES COMPLETE", "#ffe14a", 3);
-        this.clearTimer = 2.6;
-        this.status = "stageclear";
-        this.sfx.play("waveClear");
-        this.sfx.play("legendary");
-        this.emit();
-        return;
-      }
       this.setBanner("WAVE CLEAR", `BONUS +${bonus} // +10 HP`, "#4dff88", 1.6);
       this.clearTimer = 1.5;
       this.eShots = [];
@@ -2909,6 +2496,7 @@ export class Engine {
     }
     this.clearInputs();
     this.status = "upgrade";
+    this.screenAt = performance.now();
     this.banner = null;
     this.emit();
   }
@@ -2953,7 +2541,7 @@ export class Engine {
   }
 
   private addP(x: number, y: number, vx: number, vy: number, life: number, color: string, size: number, drag: number) {
-    if (this.particles.length > 900) return;
+    if (this.particles.length > (this.lowFx ? 160 : 900) || (this.lowFx && Math.random() < 0.45)) return;
     this.particles.push({ x, y, vx, vy, life, max: life, size, color, drag });
   }
 
@@ -2996,261 +2584,53 @@ export class Engine {
 
   private emit() {
     const p = this.player;
+    const weapon = WEAPON_BY_ID[this.current];
+    const slot = this.inv[this.current];
+    const left = weapon.ammo ? slot.ammo / this.maxAmmo(weapon.id) : 1 - slot.heat;
+    const boss = this.enemies.find((e) => e.kind === "boss" && !e.dead);
+    const hostiles = this.enemies.length + Math.max(0, this.toSpawn - this.spawned) + (this.bossPending > 0 ? 1 : 0);
     this.cb.onSnapshot({
       status: this.status,
-      score: this.score,
-      best: Math.max(this.best, this.status === "gameover" ? this.best : 0),
+      stage: this.stage.id,
       wave: this.wave,
+      hostiles,
+      waveDone: clamp(1 - hostiles / Math.max(1, this.toSpawn), 0, 1),
+      score: this.score,
+      best: Math.max(getSave().best[this.stage.id] ?? 0, this.score),
+      newBest: this.newBest,
       kills: this.kills,
       maxCombo: this.maxCombo,
+      combo: this.comboMult(),
+      boss: boss ? { name: this.bossName, left: Math.max(0, boss.hp / boss.maxHp), phase: boss.phase } : null,
       character: this.character,
-      soundOn: this.sfx.enabled,
-      musicOn: this.music.on,
-      stage: this.stage,
-      stageIndex: Math.max(0, STAGES.findIndex((s) => s.id === this.stage)),
-      stageCount: STAGES.length,
-      wavesPerStage: WAVES_PER_STAGE,
-      endless: this.endless,
-      stageClear: this.stageCleared,
-      unlocked: [...this.unlocked],
-      choices: this.choices,
-      newBest: this.newBest,
+      hp: Math.ceil(p.hp),
+      maxHp: p.maxHp,
+      shield: Math.ceil(p.shield),
+      maxShield: Math.max(p.maxShield, Math.ceil(p.shield)),
       abilityPct: p.abilityMax > 0 ? 1 - p.abilityCd / p.abilityMax : 1,
-      weaponsOwned: WEAPONS.filter((w) => this.inv[w.id].owned).length,
+      abilityActive: p.overdrive > 0 || p.phase > 0 || p.barrier > 0 || p.nextCrit || this.drone !== null,
+      soundOn: this.sfx.enabled,
+      choices: this.choices,
+      weapon: weapon.id,
+      weaponTier: slot.tier,
+      weaponLeft: left,
+      weaponLow: slot.overheated || (weapon.ammo > 0 && left < 0.25),
+      carried: WEAPONS.filter((w) => this.inv[w.id].owned).map((w) => ({ id: w.id, tier: this.inv[w.id].tier, empty: !this.usable(w.id) })),
+      fps: Math.round(this.fps),
     });
-  }
-
-  /* ------------------------------ Background layers ------------------------------ */
-
-  /** Rebuilds all stage art when the arena changes. */
-  private buildStageLayers() {
-    if (this.stageKey === this.stage && this.parallax.length) return;
-    this.stageKey = this.stage;
-    const def = STAGE_BY_ID[this.stage];
-    this.floorSeed = this.stage.length * 7919 + this.stage.charCodeAt(0);
-    this.deepLayer = this.buildDeepLayer(def);
-    this.floorLayer = this.buildFloorLayer(def);
-    this.parallax = [this.buildParallaxA(def), this.buildParallaxB(def)];
-    this.lamps = [];
-    const cols = [def.palette.accent, def.palette.glow, def.palette.accent];
-    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: A.y + 1, color: cols[i % 3], ph: i * 0.7 });
-    for (let i = 0; i < 9; i++) this.lamps.push({ x: A.x + 26 + i * 52, y: AB - 2, color: cols[(i + 1) % 3], ph: i * 0.5 + 2 });
-    for (let i = 0; i < 4; i++) this.lamps.push({ x: A.x + 1, y: A.y + 30 + i * 50, color: cols[i % 3], ph: i });
-    for (let i = 0; i < 4; i++) this.lamps.push({ x: AR - 2, y: A.y + 30 + i * 50, color: cols[(i + 2) % 3], ph: i + 1 });
-    this.motes = Array.from({ length: 40 }, () => ({ x: rand(0, W), y: rand(0, H), s: rand(0.1, 0.25), v: rand(2, 7) }));
-  }
-
-  private buildDeepLayer(def: StageDef) {
-    const c = document.createElement("canvas");
-    c.width = W + 64;
-    c.height = H + 64;
-    const g = c.getContext("2d");
-    if (!g) return c;
-    g.fillStyle = def.palette.deep;
-    g.fillRect(0, 0, c.width, c.height);
-    const p = def.palette;
-    const blobs: [number, number, number, string][] = [
-      [90, 80, 110, p.accent],
-      [400, 210, 130, p.glow],
-      [300, 60, 80, p.accent],
-      [120, 260, 90, p.glow],
-    ];
-    blobs.forEach(([x, y, r, col], i) => {
-      const gr = g.createRadialGradient(x, y, 0, x, y, r);
-      gr.addColorStop(0, hexAlpha(col, 0.14 - i * 0.015));
-      gr.addColorStop(1, "rgba(0,0,0,0)");
-      g.fillStyle = gr;
-      g.fillRect(0, 0, c.width, c.height);
-    });
-    g.fillStyle = hexAlpha(p.accent, 0.12);
-    for (let x = 0; x < c.width; x += 24) g.fillRect(x, 0, 1, c.height);
-    for (let y = 0; y < c.height; y += 24) g.fillRect(0, y, c.width, 1);
-    g.fillStyle = hexAlpha(p.glow, 0.3);
-    for (let x = 0; x < c.width; x += 24) {
-      for (let y = 0; y < c.height; y += 24) {
-        if ((x * 7 + y * 3) % 5 === 0) g.fillRect(x - 1, y - 1, 3, 3);
-      }
-    }
-    return c;
-  }
-
-  /** Far parallax band: skyline silhouettes or machinery behind the arena. */
-  private buildParallaxA(def: StageDef) {
-    const c = document.createElement("canvas");
-    c.width = W + 120;
-    c.height = H;
-    const g = c.getContext("2d");
-    if (!g) return c;
-    let seed = this.floorSeed + 11;
-    const rnd = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-    const p = def.palette;
-    for (let x = 0; x < c.width; x += 18) {
-      const h = 26 + Math.floor(rnd() * 74);
-      const y = AB - h;
-      g.fillStyle = hexAlpha(p.floor, 0.9);
-      g.fillRect(x, y, 17, h);
-      g.fillStyle = hexAlpha(p.accent, 0.16);
-      g.fillRect(x, y, 17, 1);
-      // lit windows
-      for (let wy = y + 5; wy < AB - 4; wy += 7) {
-        if (rnd() < 0.34) g.fillStyle = hexAlpha(rnd() < 0.5 ? p.accent : p.glow, 0.55);
-        else g.fillStyle = hexAlpha(p.floorAlt, 0.6);
-        g.fillRect(x + 2, wy, 3, 2);
-        g.fillRect(x + 9, wy, 3, 2);
-      }
-    }
-    return c;
-  }
-
-  /** Near parallax band: pipes, conduits and stage-specific silhouettes. */
-  private buildParallaxB(def: StageDef) {
-    const c = document.createElement("canvas");
-    c.width = W + 120;
-    c.height = H;
-    const g = c.getContext("2d");
-    if (!g) return c;
-    let seed = this.floorSeed + 97;
-    const rnd = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-    const p = def.palette;
-    for (let i = 0; i < 26; i++) {
-      const x = Math.floor(rnd() * c.width);
-      const y = A.y + Math.floor(rnd() * (A.h - 40));
-      const w = 10 + Math.floor(rnd() * 40);
-      g.fillStyle = hexAlpha(p.floorAlt, 0.85);
-      g.fillRect(x, y, w, 4);
-      g.fillStyle = hexAlpha(p.glow, 0.5);
-      g.fillRect(x + 1, y + 1, Math.max(2, w - 6), 1);
-    }
-    return c;
-  }
-
-  private buildFloorLayer(def: StageDef) {
-    const c = document.createElement("canvas");
-    c.width = W;
-    c.height = H;
-    const g = c.getContext("2d");
-    if (!g) return c;
-    let seed = this.floorSeed;
-    const rnd = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-    const p = def.palette;
-    const slip = this.stage === "cryo";
-    const glitch = this.stage === "voidrift";
-    for (let y = A.y; y < AB; y += 16) {
-      for (let x = A.x; x < AR; x += 16) {
-        const alt = (((x - A.x) / 16 + (y - A.y) / 16) & 1) === 0;
-        g.fillStyle = alt ? p.floor : p.floorAlt;
-        g.fillRect(x, y, 15, 15);
-        g.fillStyle = "rgba(255,255,255,0.045)";
-        g.fillRect(x, y, 15, 1);
-        g.fillStyle = "rgba(0,0,0,0.3)";
-        g.fillRect(x, y + 14, 15, 1);
-        if (slip && alt) {
-          // glossy ice sheen
-          g.fillStyle = "rgba(220,245,255,0.13)";
-          g.fillRect(x + 1, y + 2, 12, 1);
-          g.fillRect(x + 3, y + 6, 8, 1);
-        }
-        if (glitch && rnd() < 0.14) {
-          // pulsing glitch seam
-          g.fillStyle = hexAlpha(rnd() < 0.5 ? p.accent : p.glow, 0.22);
-          g.fillRect(x, y + Math.floor(rnd() * 14), 15, 1);
-        }
-        if (rnd() < 0.12) {
-          g.fillStyle = "rgba(6,8,14,0.9)";
-          g.fillRect(x + 2, y + 2, 2, 2);
-          g.fillRect(x + 11, y + 2, 2, 2);
-          g.fillRect(x + 2, y + 11, 2, 2);
-          g.fillRect(x + 11, y + 11, 2, 2);
-        }
-        if (rnd() < 0.06) {
-          g.fillStyle = hexAlpha(p.accent, 0.3);
-          g.fillRect(x + 4 + Math.floor(rnd() * 6), y + 4 + Math.floor(rnd() * 6), 2, 2);
-        }
-      }
-    }
-    // stage-specific wall dressing
-    for (let x = A.x + 2; x < AR - 2; x += 6) {
-      g.fillStyle = hexAlpha(p.accent, 0.2);
-      g.fillRect(x, A.y + 1, 3, 2);
-      g.fillRect(x, AB - 3, 3, 2);
-    }
-    g.fillStyle = hexAlpha(p.glow, 0.1);
-    for (let a = 0; a < TAU; a += 0.05) {
-      g.fillRect(Math.round(W / 2 + Math.cos(a) * 38), Math.round(A.y + A.h / 2 + Math.sin(a) * 38), 1, 1);
-      g.fillRect(Math.round(W / 2 + Math.cos(a) * 24), Math.round(A.y + A.h / 2 + Math.sin(a) * 24), 1, 1);
-    }
-    g.fillStyle = "#05060a";
-    g.fillRect(0, A.y - 2, W, 2);
-    g.fillRect(0, AB, W, 2);
-    g.fillRect(A.x - 2, A.y, 2, A.h);
-    g.fillRect(AR, A.y, 2, A.h);
-    g.fillStyle = p.floorAlt;
-    g.fillRect(A.x, A.y - 1, A.w, 1);
-    g.fillStyle = hexAlpha(p.accent, 0.55);
-    g.fillRect(A.x, A.y - 2, A.w, 1);
-    return c;
-  }
-
-  /** Seeds the stage's environmental hazards. */
-  private spawnStageHazards() {
-    const def = STAGE_BY_ID[this.stage];
-    this.hazards = [];
-    for (const kind of def.hazard) {
-      const count = kind === "toxic" ? 4 : kind === "gust" ? 2 : 3;
-      for (let i = 0; i < count; i++) this.addHazard(kind);
-    }
-  }
-
-  private addHazard(kind: HazardKind) {
-    if (this.hazards.length > 14) return;
-    for (let tries = 0; tries < 24; tries++) {
-      const x = rand(A.x + 24, AR - 24);
-      const y = rand(A.y + 24, AB - 24);
-      if (Math.hypot(x - this.player.x, y - this.player.y) < 46) continue;
-      if (this.hazards.some((h) => Math.hypot(h.x - x, h.y - y) < 34)) continue;
-      if (this.crates.some((c) => Math.hypot(c.x - x, c.y - y) < 30)) continue;
-      const spec = HAZARD_SPEC[kind];
-      this.hazards.push({
-        kind, id: this.nextId++, x, y, r: spec.r, hp: spec.hp, maxHp: spec.hp,
-        life: spec.life, max: spec.life, fuse: kind === "vent" ? rand(3, 7) : kind === "icicle" ? rand(2.5, 6) : 0,
-        armed: false, dead: false, flash: 0, seed: rand(0, TAU),
-      });
-      return;
-    }
-  }
-
-  private buildVignette() {
-    const c = document.createElement("canvas");
-    c.width = W;
-    c.height = H;
-    const g = c.getContext("2d");
-    if (!g) return c;
-    const gr = g.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.95);
-    gr.addColorStop(0, "rgba(0,0,0,0)");
-    gr.addColorStop(1, "rgba(0,0,0,0.55)");
-    g.fillStyle = gr;
-    g.fillRect(0, 0, W, H);
-    return c;
   }
 
   /* ------------------------------ Rendering ------------------------------ */
 
   private render() {
-    const ctx = this.ctx;
+    const { ctx, view } = this;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = false;
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
-    this.drawBackground();
+    this.drawBackdrop();
+    ctx.translate(view.ox, view.oy);
+    this.drawFloor();
 
     const sx = this.shake > 0 ? Math.round(rand(-this.shake, this.shake)) : 0;
     const sy = this.shake > 0 ? Math.round(rand(-this.shake, this.shake)) : 0;
@@ -3260,9 +2640,6 @@ export class Engine {
     ctx.clip();
     ctx.translate(sx, sy);
 
-    this.drawHazards();
-    this.drawFields();
-    this.drawTurrets();
     this.drawDecals();
     this.drawCrates();
     this.drawPickups();
@@ -3271,106 +2648,95 @@ export class Engine {
     this.drawGhosts();
     this.drawEnemies();
     this.drawShots();
-    if (this.status !== "menu" && (this.status !== "gameover" || this.player.hp > 0)) this.drawPlayer();
+    if (this.status === "menu") this.drawPatrol();
+    else if (this.status !== "gameover") this.drawPlayer();
     this.drawDrone();
+    this.drawMeteors();
     this.drawEffects();
     this.drawParticles();
     this.drawTexts();
     ctx.restore();
 
-    ctx.drawImage(this.vignette, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (!this.lowFx) ctx.drawImage(this.vignette, 0, 0);
     if (this.hurtFlash > 0) {
-      ctx.globalAlpha = this.hurtFlash * 1.6;
       ctx.fillStyle = "#ff2040";
-      ctx.fillRect(0, 0, W, 4);
-      ctx.fillRect(0, H - 4, W, 4);
-      ctx.fillRect(0, 0, 4, H);
-      ctx.fillRect(W - 4, 0, 4, H);
+      ctx.globalAlpha = this.hurtFlash * 1.6;
+      ctx.fillRect(0, 0, view.w, 4);
+      ctx.fillRect(0, view.h - 4, view.w, 4);
+      ctx.fillRect(0, 0, 4, view.h);
+      ctx.fillRect(view.w - 4, 0, 4, view.h);
       ctx.globalAlpha = this.hurtFlash * 0.25;
-      ctx.fillRect(0, 0, W, H);
+      ctx.fillRect(0, 0, view.w, view.h);
       ctx.globalAlpha = 1;
     }
-    if (this.status !== "menu") {
-      this.drawHud();
-      if (this.banner && this.status === "playing") this.drawBanner();
+    if (this.banner && this.status === "playing") {
+      ctx.translate(view.ox, view.oy);
+      this.drawBanner();
     }
+
+    this.screen.imageSmoothingEnabled = false;
+    this.screen.drawImage(this.world, 0, 0, view.w * view.scale, view.h * view.scale);
   }
 
-  private drawBackground() {
-    const ctx = this.ctx;
-    const p = this.player;
-    const def = STAGE_BY_ID[this.stage];
-    const ox = Math.round(-32 - (p.x - W / 2) * 0.07 + Math.sin(this.time * 0.2) * 3);
-    const oy = Math.round(-32 - (p.y - H / 2) * 0.07);
-    ctx.drawImage(this.deepLayer, ox, oy);
-    // Two parallax bands with different scroll depth.
-    if (this.parallax[0]) {
-      const bx = Math.round(-60 - (p.x - W / 2) * 0.14);
-      const by = Math.round(-18 - (p.y - H / 2) * 0.1);
-      ctx.globalAlpha = 0.85;
-      ctx.drawImage(this.parallax[0], bx, by);
-      ctx.globalAlpha = 0.6;
-      ctx.drawImage(this.parallax[1], Math.round(-60 - (p.x - W / 2) * 0.26), Math.round(-10 - (p.y - H / 2) * 0.16));
-      ctx.globalAlpha = 1;
-    }
-    ctx.drawImage(this.floorLayer, 0, 0);
-    // Stage lighting tint over the arena.
-    ctx.fillStyle = def.palette.tint;
-    ctx.fillRect(0, 0, W, H);
-    if (this.stage === "spire") {
-      // Rain streaks plus lightning flashes.
-      this.lightning -= 0.016;
-      if (this.lightning <= 0 && Math.random() < 0.004) this.lightning = 0.14;
-      if (this.lightning > 0) {
-        ctx.fillStyle = `rgba(200,215,255,${0.32 * Math.min(1, this.lightning / 0.14)})`;
-        ctx.fillRect(0, 0, W, H);
-      }
-      ctx.strokeStyle = "rgba(180,205,255,0.5)";
-      ctx.lineWidth = 1;
-      for (let i = 0; i < 34; i++) {
-        const rx = (this.time * 130 + i * 61) % (W + 40) - 20;
-        const ry = (this.time * 460 + i * 97) % (H + 30);
-        ctx.beginPath();
-        ctx.moveTo(rx, ry);
-        ctx.lineTo(rx - 3, ry + 9);
-        ctx.stroke();
-      }
-    }
-    if (this.stage === "magma") {
-      // Drifting embers rising from below.
-      for (let i = 0; i < 18; i++) {
-        const ex = (Math.sin(this.time * 0.6 + i) * 60 + i * 27) % W;
-        const ey = AB - ((this.time * 26 + i * 43) % (A.h + 20));
-        ctx.fillStyle = i % 3 ? "#ff7a2f" : "#ffd34d";
-        ctx.fillRect(Math.round(ex), Math.round(ey), 1, 2);
-      }
-    }
-    if (this.stage === "voidrift") {
-      // Slow glitch bands sweeping the screen.
-      for (let i = 0; i < 3; i++) {
-        const gy = Math.round((this.time * 40 + i * 90) % H);
-        ctx.fillStyle = i % 2 ? "rgba(255,79,216,0.07)" : "rgba(255,225,74,0.06)";
-        ctx.fillRect(0, gy, W, 2);
-      }
-    }
-    for (const l of this.lamps) {
-      const pulse = 0.55 + 0.45 * Math.sin(this.time * 2.2 + l.ph);
-      ctx.globalAlpha = 0.18 * pulse;
-      ctx.fillStyle = l.color;
-      ctx.fillRect(l.x - 5, l.y - 3, 11, 7);
-      ctx.globalAlpha = 0.35 * pulse;
-      ctx.fillRect(l.x - 3, l.y - 2, 7, 5);
-      ctx.globalAlpha = 1;
-      ctx.fillRect(l.x - 1, l.y, 3, 1);
-    }
-    ctx.fillStyle = "#9fdcff";
+  private drawBackdrop() {
+    const { ctx, view, player: p } = this;
+    const drift = this.status === "menu" ? Math.sin(this.time * 0.25) * 14 : (p.x - W / 2) * 0.07;
+    const x = -32 - drift + Math.sin(this.time * 0.2) * 3;
+    ctx.drawImage(this.deepLayer, Math.round(x), Math.round(-32 - (p.y - H / 2) * 0.07));
+    if (this.lowFx) return;
+    ctx.fillStyle = this.stage.theme.glow[0];
     for (const m of this.motes) {
-      const mx = (((m.x - (p.x - W / 2) * m.s + this.time * m.v) % W) + W) % W;
-      const my = (((m.y - (p.y - H / 2) * m.s - this.time * m.v * 0.4) % H) + H) % H;
+      const mx = (((m.x - (p.x - W / 2) * m.s + this.time * m.v) % view.w) + view.w) % view.w;
+      const my = (((m.y - (p.y - H / 2) * m.s - this.time * m.v * 0.4) % view.h) + view.h) % view.h;
       ctx.globalAlpha = 0.12 + m.s * 0.6;
       ctx.fillRect(Math.round(mx), Math.round(my), 1, 1);
     }
     ctx.globalAlpha = 1;
+  }
+
+  private drawFloor() {
+    const { ctx } = this;
+    ctx.drawImage(this.floorLayer, A.x - FRAME, A.y - FRAME);
+    for (const l of this.lamps) {
+      const pulse = 0.55 + 0.45 * Math.sin(this.time * 2.2 + l.ph);
+      ctx.fillStyle = l.color;
+      if (!this.lowFx) {
+        ctx.globalAlpha = 0.18 * pulse;
+        ctx.fillRect(l.x - 5, l.y - 3, 11, 7);
+        ctx.globalAlpha = 0.35 * pulse;
+        ctx.fillRect(l.x - 3, l.y - 2, 7, 5);
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillRect(l.x - 1, l.y, 3, 1);
+    }
+  }
+
+  /** Behind the menus: enemies on patrol, purely for show. */
+  private drawPatrol() {
+    const kinds: EnemyKind[] = ["runner", "sniper", "splitter", "mage", "bomber", "brute", "support", "grunt"];
+    kinds.forEach((kind, i) => {
+      const t = this.time * (0.14 + i * 0.015) + i * 1.9;
+      const x = W / 2 + Math.cos(t) * (100 + (i % 4) * 38);
+      const y = A.y + A.h / 2 + Math.sin(t * 1.3 + i) * (48 + (i % 3) * 18);
+      this.sprite(enemySprite(kind, false, false), x, y, Math.sin(t) > 0, 0.75);
+    });
+  }
+
+  private drawMeteors() {
+    const ctx = this.ctx;
+    for (const m of this.meteors) {
+      const falling = m.t / METEOR_FALL;
+      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(this.time * 30);
+      this.pixelCircle(m.x, m.y, 40 * (0.45 + falling * 0.55), "#ff5a36", 1);
+      ctx.globalAlpha = 1;
+      const x = Math.round(m.x + falling * 230 * 0.35);
+      const y = Math.round(m.y - falling * 230);
+      for (const [size, color] of [[11, "#8f3418"], [9, "#ff5a36"], [5, "#ffe2b0"]] as const) {
+        ctx.fillStyle = color;
+        ctx.fillRect(x - (size >> 1), y - (size >> 1), size, size);
+      }
+    }
   }
 
   private sprite(img: HTMLCanvasElement, x: number, y: number, flip = false, alpha = 1) {
@@ -3395,10 +2761,14 @@ export class Engine {
     const len = Math.hypot(dx, dy);
     const steps = Math.max(1, Math.ceil(len / gap));
     const h = Math.floor(size / 2);
+    // Beams and laser sights are aimed far past the arena; stop where they leave it.
+    const exitX = dx > 0 ? (AR + 8 - x1) / dx : dx < 0 ? (A.x - 8 - x1) / dx : 1;
+    const exitY = dy > 0 ? (AB + 8 - y1) / dy : dy < 0 ? (A.y - 8 - y1) / dy : 1;
+    const end = Math.min(1, exitX, exitY);
     ctx.fillStyle = color;
     for (let i = 0; i <= steps; i++) {
       const t = (i + offset) / steps;
-      if (t > 1) break;
+      if (t > end) break;
       ctx.fillRect(Math.round(x1 + dx * t) - h, Math.round(y1 + dy * t) - h, size, size);
     }
   }
@@ -3413,184 +2783,9 @@ export class Engine {
     }
   }
 
-  private text(t: string, x: number, y: number, color: string, size: number, align: CanvasTextAlign = "left") {
-    const ctx = this.ctx;
-    ctx.font = `bold ${size}px ${FONT}`;
-    ctx.textAlign = align;
-    ctx.textBaseline = "top";
-    ctx.fillStyle = "#05060a";
-    ctx.fillText(t, Math.round(x) + 1, Math.round(y) + 1);
-    ctx.fillStyle = color;
-    ctx.fillText(t, Math.round(x), Math.round(y));
-  }
-
-  private drawHazards() {
-    const ctx = this.ctx;
-    for (const h of this.hazards) {
-      if (h.kind === "toxic") {
-        const t = h.max > 0 ? h.life / h.max : 1;
-        ctx.globalAlpha = 0.42 * (h.max > 0 ? Math.min(1, t * 3) : 1);
-        ctx.fillStyle = "#5c9c1f";
-        ctx.beginPath();
-        ctx.arc(h.x, h.y, h.r, 0, TAU);
-        ctx.fill();
-        ctx.globalAlpha = 0.5;
-        ctx.fillStyle = "#a8ff3d";
-        for (let i = 0; i < 6; i++) {
-          const a = h.seed + i * 1.05 + this.time * 0.6;
-          ctx.fillRect(Math.round(h.x + Math.cos(a) * h.r * 0.6), Math.round(h.y + Math.sin(a) * h.r * 0.6), 2, 2);
-        }
-        ctx.globalAlpha = 1;
-        continue;
-      }
-      if (h.kind === "well") {
-        ctx.globalAlpha = 0.25;
-        this.pixelCircle(h.x, h.y, h.r * (0.8 + 0.2 * Math.sin(this.time * 4)), "#a35cff", 1);
-        ctx.globalAlpha = 0.55;
-        this.pixelCircle(h.x, h.y, h.r * 0.4, "#f0d9ff", 1);
-        ctx.globalAlpha = 1;
-        continue;
-      }
-      if (h.kind === "gust") {
-        ctx.globalAlpha = 0.18;
-        for (let i = 0; i < 5; i++) {
-          const gy = Math.round(h.y + Math.sin(this.time * 2 + i) * 10);
-          this.pixelLine(A.x + i * 90, gy, A.x + i * 90 + 60, gy, "#cfd8ff", 1, 4, (this.time * 14) % 4);
-        }
-        ctx.globalAlpha = 1;
-        continue;
-      }
-      if (h.kind === "icicle") {
-        // Telegraph: shadow grows, then a warning line flashes.
-        if (h.armed) {
-          const blink = Math.floor(this.time * 16) % 2 === 0;
-          ctx.globalAlpha = 0.3 + (h.fuse > 0.4 ? 0.15 : 0.4);
-          if (blink) {
-            this.pixelLine(h.x - 7, A.y, h.x - 7, h.y, "#ff2a4a", 1, 3);
-            this.pixelLine(h.x + 7, A.y, h.x + 7, h.y, "#ff2a4a", 1, 3);
-          }
-          ctx.fillStyle = "rgba(150,200,255,0.35)";
-          ctx.fillRect(Math.round(h.x - 7), Math.round(h.y - 2), 15, 4);
-          ctx.globalAlpha = 1;
-        } else {
-          ctx.globalAlpha = 0.25;
-          ctx.fillStyle = "#7fd8ff";
-          ctx.fillRect(Math.round(h.x - 3), Math.round(h.y - 3), 7, 3);
-          ctx.globalAlpha = 1;
-        }
-        continue;
-      }
-      if (h.kind === "vent") {
-        ctx.fillStyle = "#3a1a12";
-        ctx.fillRect(Math.round(h.x - h.r), Math.round(h.y - h.r), h.r * 2, h.r * 2);
-        ctx.fillStyle = "#ff7a2f";
-        ctx.fillRect(Math.round(h.x - h.r + 2), Math.round(h.y - h.r + 2), h.r * 2 - 4, h.r * 2 - 4);
-        ctx.fillStyle = "#ffd34d";
-        ctx.fillRect(Math.round(h.x - 3), Math.round(h.y - 3), 6, 6);
-        if (h.armed) {
-          const blink = Math.floor(this.time * 18) % 2 === 0;
-          ctx.globalAlpha = blink ? 0.8 : 0.3;
-          this.pixelCircle(h.x, h.y, h.r + 3 + Math.sin(this.time * 14) * 2, "#ff3b2f", 1);
-          ctx.globalAlpha = 1;
-          this.text("ERUPT", h.x, h.y - h.r - 10, "#ff6b4a", 6, "center");
-        }
-        continue;
-      }
-      const spr = hazardSprite(h.kind, h.flash > 0);
-      ctx.fillStyle = "rgba(0,0,0,0.35)";
-      ctx.fillRect(Math.round(h.x - h.r), Math.round(h.y + h.r - 1), h.r * 2, 2);
-      this.sprite(spr, h.x, h.y);
-      if (h.kind === "barrel" && h.maxHp > 1) {
-        const w = 12;
-        ctx.fillStyle = "#0a0b10";
-        ctx.fillRect(Math.round(h.x - w / 2), Math.round(h.y - h.r - 6), w, 2);
-        ctx.fillStyle = "#ff8c3d";
-        ctx.fillRect(Math.round(h.x - w / 2), Math.round(h.y - h.r - 6), Math.ceil(w * Math.max(0, h.hp / h.maxHp)), 1);
-      }
-    }
-  }
-
-  private drawTurrets() {
-    const ctx = this.ctx;
-    for (const t of this.turrets) {
-      if (t.life < 1.5 && Math.floor(this.time * 8) % 2 === 0) continue;
-      ctx.fillStyle = "rgba(0,0,0,0.35)";
-      ctx.fillRect(Math.round(t.x - 6), Math.round(t.y + 5), 13, 2);
-      this.sprite(turretSprite(t.zap > 0 ? 1 : 0), t.x, t.y);
-      ctx.fillStyle = "#9d7dff";
-      ctx.fillRect(Math.round(t.x), Math.round(t.y - 9), 1, 2);
-      if (t.zap > 0) {
-        const x2 = t.x + Math.cos(t.ang) * 60;
-        const y2 = t.y + Math.sin(t.ang) * 60;
-        ctx.globalCompositeOperation = "lighter";
-        this.pixelLine(t.x, t.y, x2, y2, "#8af7ff", 2, 2);
-        this.pixelLine(t.x, t.y, x2, y2, "#ffffff", 1, 1);
-        ctx.globalCompositeOperation = "source-over";
-      }
-      const w = 14;
-      ctx.fillStyle = "#0a0b10";
-      ctx.fillRect(Math.round(t.x - w / 2), Math.round(t.y - 13), w, 2);
-      ctx.fillStyle = "#9d7dff";
-      ctx.fillRect(Math.round(t.x - w / 2), Math.round(t.y - 13), Math.ceil(w * Math.max(0, t.life / 16)), 1);
-    }
-  }
-
-  private drawFields() {
-    const ctx = this.ctx;
-    if (this.timeField.t > 0) {
-      const f = this.timeField;
-      const a = Math.min(0.4, f.t / 3.5 * 0.4);
-      ctx.globalAlpha = a;
-      this.pixelCircle(f.x, f.y, f.r, "#4fd8ff", 2);
-      this.pixelCircle(f.x, f.y, f.r * 0.72, "#c06bff", 1);
-      ctx.globalAlpha = a * 0.35;
-      ctx.fillStyle = "#4fd8ff";
-      ctx.beginPath();
-      ctx.arc(f.x, f.y, f.r, 0, TAU);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
-    if (this.barrier.t > 0) {
-      const b = this.barrier;
-      const blink = b.t < 1 && Math.floor(this.time * 10) % 2 === 0;
-      ctx.globalAlpha = blink ? 0.35 : 0.75;
-      for (let x = b.x1; x < b.x2; x += 3) {
-        const h = 4 + Math.sin(this.time * 8 + x) * 2;
-        ctx.fillStyle = "#ffd34d";
-        ctx.fillRect(Math.round(x), Math.round(b.y - h / 2), 2, Math.round(h));
-        ctx.fillStyle = "#fff6d0";
-        ctx.fillRect(Math.round(x), Math.round(b.y), 2, 1);
-      }
-      ctx.globalAlpha = 1;
-    }
-    const o = this.orbital;
-    if (o.t >= 0) {
-      // Painted crosshair, then the crossed X/Y beams.
-      if (o.phase === 0) {
-        const p = 1 - o.t / 1.05;
-        ctx.globalAlpha = 0.5 + 0.5 * Math.sin(this.time * 20);
-        this.pixelLine(o.x - 10, o.y - 10, o.x + 10, o.y + 10, "#ff4fd8", 1, 2);
-        this.pixelLine(o.x + 10, o.y - 10, o.x - 10, o.y + 10, "#4ff0ff", 1, 2);
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(Math.round(o.x), Math.round(o.y), 2, 2);
-        ctx.globalAlpha = p;
-        this.pixelCircle(o.x, o.y, 16 * (1 - p) + 6, "#ffe14a", 1);
-        ctx.globalAlpha = 1;
-      } else {
-        const a = Math.min(1, o.t / 1.1);
-        ctx.globalCompositeOperation = "lighter";
-        ctx.globalAlpha = a * 0.85;
-        for (const sign of [1, -1]) {
-          const dx = sign * 0.6 * 400;
-          const dy = sign * 0.8 * 400;
-          this.pixelLine(o.x - dx, o.y - dy, o.x + dx, o.y + dy, "#ff4fd8", 11, 2);
-          this.pixelLine(o.x - dx, o.y - dy, o.x + dx, o.y + dy, "#ffffff", 4, 1);
-        }
-        ctx.globalAlpha = 1;
-        ctx.globalCompositeOperation = "source-over";
-      }
-    }
+  private text(t: string, x: number, y: number, color: string, size: number, align: "left" | "center" | "right" = "left") {
+    // The small face sits 1px lower so it lines up with the bars beside it.
+    drawPixelText(this.ctx, t, x, size < 7 ? y + 1 : y, color, size, align);
   }
 
   private drawDecals() {
@@ -3738,7 +2933,7 @@ export class Engine {
 
       const teleFlash = e.tele > 0 && Math.floor(this.time * 20) % 2 === 0;
       const fuseFlash = e.fuse > 0 && Math.floor(this.time * 30) % 2 === 0;
-      const spr = enemySprite(e.kind, e.elite, e.flash > 0 || teleFlash || fuseFlash);
+      const spr = enemySprite(e.kind, e.elite, e.flash > 0 || teleFlash || fuseFlash, e.kind === "boss" && this.stage.num ? this.stage.theme.glow[0] : "");
       const flip = p.x < e.x;
       if (e.kind === "mage" && e.tele > 0 && e.teleKind === "tp") {
         this.sprite(spr, e.x + rand(-3, 3), e.y + hover, flip, 0.5 * spawnA);
@@ -3870,6 +3065,42 @@ export class Engine {
           ctx.fillRect(x - 4, y, 1, 1);
           ctx.fillRect(x + 4, y, 1, 1);
           break;
+        case "slug":
+          ctx.globalAlpha = 0.45;
+          ctx.fillStyle = "#d9a066";
+          for (let i = 1; i < 4; i++) ctx.fillRect(Math.round(s.x - s.vx * 0.012 * i) - 1, Math.round(s.y - s.vy * 0.012 * i) - 1, 3, 3);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = "#ffe6c4";
+          ctx.fillRect(x - 2, y - 2, 4, 4);
+          break;
+        case "needle": {
+          const a = Math.atan2(s.vy, s.vx);
+          for (let i = 0; i < 6; i++) {
+            ctx.fillStyle = i === 0 ? "#ffffff" : "#3dffb0";
+            ctx.fillRect(Math.round(s.x - Math.cos(a) * i), Math.round(s.y - Math.sin(a) * i), 1, 1);
+          }
+          break;
+        }
+        case "grenade":
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "#1c2612";
+          ctx.fillRect(x - 3, y - 3, 7, 7);
+          ctx.fillStyle = "#9bd14b";
+          ctx.fillRect(x - 2, y - 2, 5, 5);
+          ctx.fillStyle = Math.floor(s.life * 14) % 2 ? "#ffffff" : "#ff4a4a";
+          ctx.fillRect(x - 1, y - 1, 2, 2);
+          ctx.globalCompositeOperation = "lighter";
+          break;
+        case "missile": {
+          const a = Math.atan2(s.vy, s.vx);
+          for (let i = 0; i < 4; i++) {
+            ctx.fillStyle = i === 0 ? "#ffffff" : "#ff6fa8";
+            ctx.fillRect(Math.round(s.x - Math.cos(a) * i) - 1, Math.round(s.y - Math.sin(a) * i) - 1, 2, 2);
+          }
+          ctx.fillStyle = "#ffc16b";
+          ctx.fillRect(Math.round(s.x - Math.cos(a) * 5) - 1, Math.round(s.y - Math.sin(a) * 5) - 1, 2, 2);
+          break;
+        }
         case "reflect":
           ctx.fillStyle = "#ffe36b";
           ctx.fillRect(x - 2, y - 2, 4, 4);
@@ -3920,6 +3151,14 @@ export class Engine {
     if (p.overdrive > 0) {
       ctx.globalAlpha = 0.5 + 0.3 * Math.sin(this.time * 18);
       this.pixelCircle(x, y, 10, "#ff7a2f", 1);
+      ctx.globalAlpha = 1;
+    }
+    if (p.barrier > 0) {
+      ctx.globalAlpha = p.barrier < 1 && Math.floor(this.time * 12) % 2 ? 0.3 : 0.9;
+      this.pixelCircle(x, y, BARRIER_RADIUS, "#4fe08a", 2);
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = "#8dffb8";
+      ctx.fillRect(x - 15, y - 15, 31, 31);
       ctx.globalAlpha = 1;
     }
     if (p.shield > 0 && (p.shieldDelay > 2.6 || this.character === "volt")) {
@@ -4047,257 +3286,12 @@ export class Engine {
     for (const t of this.texts) {
       this.ctx.globalAlpha = clamp((t.life / t.max) * 2, 0, 1);
       const pop = t.size >= 9 && t.life > t.max - 0.12 ? 2 : 0;
-      this.text(t.text, t.x, t.y, t.color, t.size + pop, "center");
+      // One font step larger on phones, and never cut off by the arena edge.
+      const size = t.size + pop + (this.touchUi ? 1.6 : 0);
+      const half = measurePixelText(t.text, size) / 2 + 2;
+      this.text(t.text, clamp(t.x, A.x + half, AR - half), t.y, t.color, size, "center");
     }
     this.ctx.globalAlpha = 1;
-  }
-
-  private drawHud() {
-    const ctx = this.ctx;
-    const p = this.player;
-    const c = CHARACTERS[this.character];
-
-    // Top bar
-    ctx.fillStyle = "rgba(7,8,14,0.94)";
-    ctx.fillRect(0, 0, W, 27);
-    ctx.fillStyle = "#4ff0ff";
-    ctx.fillRect(0, 27, W / 2, 1);
-    ctx.fillStyle = "#ff4fd8";
-    ctx.fillRect(W / 2, 27, W / 2, 1);
-
-    ctx.fillStyle = "#141826";
-    ctx.fillRect(2, 2, 24, 23);
-    ctx.fillStyle = c.palette.m;
-    ctx.fillRect(2, 2, 24, 1);
-    ctx.fillRect(2, 24, 24, 1);
-    const cs = characterSprite(this.character);
-    ctx.drawImage(cs, Math.round(14 - cs.width / 2), Math.round(13 - cs.height / 2) - 1);
-    if (p.abilityCd > 0) {
-      ctx.fillStyle = "rgba(0,0,0,0.6)";
-      const h = Math.round(21 * (p.abilityCd / p.abilityMax));
-      ctx.fillRect(3, 3 + (21 - h), 22, h);
-    }
-
-    this.text("HP", 30, 3, "#8b96a8", 6);
-    ctx.fillStyle = "#2a1218";
-    ctx.fillRect(42, 4, 96, 6);
-    ctx.fillStyle = p.hp / p.maxHp > 0.3 ? "#4dff88" : Math.floor(this.time * 6) % 2 ? "#ff4a5a" : "#ff8a8a";
-    ctx.fillRect(42, 4, Math.round(96 * Math.max(0, p.hp / p.maxHp)), 6);
-    ctx.fillStyle = "rgba(255,255,255,0.3)";
-    ctx.fillRect(42, 4, Math.round(96 * Math.max(0, p.hp / p.maxHp)), 1);
-    this.text(`${Math.ceil(p.hp)}/${p.maxHp}`, 142, 3, "#e8f0f8", 6);
-
-    this.text("SH", 30, 11, "#8b96a8", 6);
-    ctx.fillStyle = "#0f1a2a";
-    ctx.fillRect(42, 12, 96, 4);
-    const shMax = Math.max(p.maxShield, p.shield, 1);
-    ctx.fillStyle = "#4fc3ff";
-    ctx.fillRect(42, 12, Math.round(96 * (p.shield / shMax)), 4);
-    if (p.maxShield <= 0 && p.shield <= 0) this.text("NONE", 142, 11, "#4a5263", 6);
-    else this.text(`${Math.ceil(p.shield)}`, 142, 11, "#9fdcff", 6);
-
-    const ready = p.abilityCd <= 0;
-    ctx.fillStyle = "#1a1530";
-    ctx.fillRect(42, 19, 96, 3);
-    ctx.fillStyle = ready ? (Math.floor(this.time * 4) % 2 ? c.palette.m : "#ffffff") : c.palette.d;
-    ctx.fillRect(42, 19, Math.round(96 * (1 - p.abilityCd / p.abilityMax)), 3);
-    this.text(ready ? `SPACE ${c.ability}` : `${c.ability} ${p.abilityCd.toFixed(1)}s`, 142, 18, ready ? c.palette.m : "#6a7488", 6);
-
-    // status chips
-    let chipX = 200;
-    const chip = (label: string, col: string) => {
-      this.text(label, chipX, 11, col, 6);
-      chipX += label.length * 4 + 8;
-    };
-    if (p.overdrive > 0) chip(`OVERDRIVE ${p.overdrive.toFixed(1)}`, "#ff9a4d");
-    if (this.drone) chip(`DRONE ${this.drone.t.toFixed(1)}`, "#7dfcff");
-    if (p.phase > 0) chip(`PHASE ${p.phase.toFixed(1)}`, "#d2b8ff");
-    if (p.nextCrit && p.phase <= 0) chip("CRIT READY", "#ffe14a");
-
-    // center: hostiles
-    const remaining = this.enemies.length + Math.max(0, this.toSpawn - this.spawned) + (this.bossPending > 0 ? 1 : 0);
-    if (chipX <= 200) this.text(`HOSTILES ${remaining}`, 240, 4, "#ff6b7a", 6, "center");
-
-    // combo badge
-    if (this.streak >= 2) {
-      const mult = this.comboMult();
-      const col = mult >= 5 ? "#ff4fd8" : mult >= 3 ? "#ffb53d" : mult >= 2 ? "#ffe14a" : "#8b96a8";
-      const bx = 330;
-      ctx.fillStyle = "#141826";
-      ctx.fillRect(bx, 3, 46, 21);
-      ctx.fillStyle = col;
-      ctx.fillRect(bx, 3, 46, 1);
-      ctx.fillRect(bx, 23, Math.round(46 * Math.max(0, this.comboTimer / 2.6)), 1);
-      this.text(`x${mult}`, bx + 4, 5, col, 10);
-      this.text(`${this.streak}`, bx + 42, 6, "#e8f0f8", 6, "right");
-      this.text("COMBO", bx + 42, 14, "#6a7488", 6, "right");
-    }
-
-    // score / wave
-    this.text(String(this.score).padStart(7, "0"), 420, 3, "#ffffff", 10, "right");
-    this.text(
-      `${this.endless ? "ENDLESS" : `ST ${STAGES.findIndex((s) => s.id === this.stage) + 1}`} · W${this.wave}`,
-      420, 15, this.wave % WAVES_PER_STAGE === 0 ? "#ff3355" : "#4ff0ff", 7, "right",
-    );
-    if (this.streak < 2) this.text(`BEST ${Math.max(this.best, this.score)}`, 384, 15, "#6a7488", 6, "right");
-
-    // buttons
-    const btns: [keyof typeof BTN, string][] = [
-      ["mute", this.sfx.enabled ? "sound" : "mute"],
-      ["pause", this.status === "paused" ? "play" : "pause"],
-      ["full", "full"],
-    ];
-    for (const [key, icon] of btns) {
-      const b = BTN[key];
-      ctx.fillStyle = "#1a1f30";
-      ctx.fillRect(b.x, b.y, BTN_SIZE, BTN_SIZE);
-      ctx.fillStyle = "#3a4260";
-      ctx.fillRect(b.x, b.y + BTN_SIZE - 1, BTN_SIZE, 1);
-      ctx.drawImage(iconSprite(icon), b.x + 3, b.y + 3);
-    }
-
-    // Boss bar
-    const boss = this.enemies.find((e) => e.kind === "boss" && !e.dead);
-    if (boss) {
-      const bw = 220;
-      const bx = (W - bw) / 2;
-      ctx.fillStyle = "rgba(7,8,14,0.85)";
-      ctx.fillRect(bx - 3, 31, bw + 6, 13);
-      this.text(`${this.bossName}${boss.phase === 2 ? " // PHASE 2" : ""}`, W / 2, 31, "#ff6b7a", 6, "center");
-      ctx.fillStyle = "#3a0d16";
-      ctx.fillRect(bx, 39, bw, 3);
-      ctx.fillStyle = boss.phase === 2 ? (Math.floor(this.time * 8) % 2 ? "#ff3355" : "#ff7a2f") : "#ff3355";
-      ctx.fillRect(bx, 39, Math.round(bw * Math.max(0, boss.hp / boss.maxHp)), 3);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(bx + bw / 2, 38, 1, 5);
-    }
-
-    // Bottom weapon bar
-    const by = 244;
-    if (this.touchHud) {
-      this.drawTouchWeaponBar(by);
-      return;
-    }
-    ctx.fillStyle = "rgba(7,8,14,0.94)";
-    ctx.fillRect(0, by - 1, W, H - by + 1);
-    ctx.fillStyle = "#2a3048";
-    ctx.fillRect(0, by - 1, W, 1);
-    const w = WEAPON_BY_ID[this.current];
-    const s = this.inv[this.current];
-    const rc = RARITY[w.rarity].color;
-    ctx.fillStyle = "#141826";
-    ctx.fillRect(3, by + 2, 30, 22);
-    ctx.fillStyle = rc;
-    ctx.fillRect(3, by + 2, 30, 1);
-    ctx.fillRect(3, by + 23, 30, 1);
-    const ws = weaponSprite(this.current, s.tier);
-    ctx.drawImage(ws, Math.round(18 - ws.width / 2), Math.round(by + 13 - ws.height / 2));
-    this.text(w.name.toUpperCase(), 37, by + 2, rc, 7);
-    this.text(`${RARITY[w.rarity].label} ${"★".repeat(s.tier)}${"☆".repeat(3 - s.tier)}`, 37, by + 11, "#6a7488", 6);
-    ctx.fillStyle = "#1a1f30";
-    ctx.fillRect(37, by + 20, 90, 3);
-    let label = "∞";
-    if (w.heat) {
-      ctx.fillStyle = s.overheated ? (Math.floor(this.time * 10) % 2 ? "#ff3355" : "#ffffff") : s.heat > 0.7 ? "#ff7a2f" : "#ffd34d";
-      ctx.fillRect(37, by + 20, Math.round(90 * s.heat), 3);
-      label = s.overheated ? "OVERHEAT" : `HEAT ${Math.round(s.heat * 100)}%`;
-    } else if (w.ammo) {
-      const max = this.maxAmmo(w.id);
-      ctx.fillStyle = s.ammo / max < 0.25 ? "#ff4a5a" : rc;
-      ctx.fillRect(37, by + 20, Math.round(90 * (s.ammo / max)), 3);
-      label = `${s.ammo}/${max}`;
-    } else {
-      ctx.fillStyle = rc;
-      ctx.fillRect(37, by + 20, 90, 3);
-    }
-    this.text(label, 152, by + 11, "#e8f0f8", 6, "right");
-
-    const slotX = 156;
-    const slotW = Math.floor((W - slotX - 4) / WEAPONS.length);
-    for (let i = 0; i < WEAPONS.length; i++) {
-      const wd = WEAPONS[i];
-      const si = this.inv[wd.id];
-      const x = slotX + i * slotW;
-      const isCur = wd.id === this.current;
-      const col = RARITY[wd.rarity].color;
-      ctx.fillStyle = isCur ? "#232a40" : "#11141f";
-      ctx.fillRect(x, by + 3, slotW - 1, 21);
-      if (isCur) {
-        ctx.fillStyle = col;
-        ctx.fillRect(x, by + 3, slotW - 1, 1);
-        ctx.fillRect(x, by + 23, slotW - 1, 1);
-        ctx.fillRect(x, by + 3, 1, 21);
-        ctx.fillRect(x + slotW - 2, by + 3, 1, 21);
-      } else if (si.owned) {
-        ctx.fillStyle = col;
-        ctx.globalAlpha = 0.6;
-        ctx.fillRect(x, by + 23, slotW - 1, 1);
-        ctx.globalAlpha = 1;
-      }
-      const icon = weaponSprite(wd.id, 1);
-      const empty = si.owned && wd.ammo > 0 && si.ammo <= 0;
-      ctx.globalAlpha = si.owned ? (empty ? 0.35 : 1) : 0.12;
-      // Scale any sprite down to fit the compact slot.
-      const maxW = slotW - 5;
-      const k = Math.min(1, maxW / icon.width, 20 / icon.height);
-      const dw = Math.max(4, Math.round(icon.width * k));
-      const dh = Math.max(4, Math.round(icon.height * k));
-      ctx.drawImage(icon, Math.round(x + (slotW - 1 - dw) / 2), Math.round(by + 13 - dh / 2), dw, dh);
-      ctx.globalAlpha = 1;
-      if (isCur) this.text(String(wd.slot), x + 2, by + 3, "#aab4c8", 5);
-      if (si.owned && si.tier > 1) this.text("+".repeat(si.tier - 1), x + slotW - 3, by + 3, col, 5, "right");
-      if (si.overheated) {
-        ctx.fillStyle = "#ff3355";
-        ctx.fillRect(x + 1, by + 21, slotW - 3, 2);
-      }
-    }
-  }
-
-  /** Compact weapon strip used on phones: fits between the two thumb sticks. */
-  private drawTouchWeaponBar(by: number) {
-    const ctx = this.ctx;
-    ctx.fillStyle = "rgba(7,8,14,0.9)";
-    ctx.fillRect(96, by - 1, 288, H - by + 1);
-    ctx.fillStyle = "#2a3048";
-    ctx.fillRect(96, by - 1, 288, 1);
-
-    const w = WEAPON_BY_ID[this.current];
-    const s = this.inv[this.current];
-    const rc = RARITY[w.rarity].color;
-    ctx.fillStyle = "#141826";
-    ctx.fillRect(100, by + 2, 26, 20);
-    ctx.fillStyle = rc;
-    ctx.fillRect(100, by + 2, 26, 1);
-    ctx.fillRect(100, by + 21, 26, 1);
-    const spr = weaponSprite(w.id, 1);
-    if (spr.width > 24) {
-      ctx.drawImage(spr, Math.round(113 - spr.width / 4), Math.round(by + 12 - spr.height / 4), Math.round(spr.width / 2), Math.round(spr.height / 2));
-    } else {
-      ctx.drawImage(spr, Math.round(113 - spr.width / 2), Math.round(by + 12 - spr.height / 2));
-    }
-    this.text(w.name.toUpperCase(), 132, by + 3, rc, 7);
-    this.text(RARITY[w.rarity].label + (s.tier > 1 ? ` +${s.tier - 1}` : ""), 132, by + 12, "#6a7488", 6);
-
-    ctx.fillStyle = "#1a1f30";
-    ctx.fillRect(262, by + 15, 108, 5);
-    let label = "∞";
-    if (w.heat) {
-      ctx.fillStyle = s.overheated
-        ? Math.floor(this.time * 10) % 2 ? "#ff3355" : "#ffffff"
-        : s.heat > 0.7 ? "#ff7a2f" : "#ffd34d";
-      ctx.fillRect(262, by + 15, Math.round(108 * s.heat), 5);
-      label = s.overheated ? "OVERHEAT" : `${Math.round(s.heat * 100)}%`;
-    } else if (w.ammo) {
-      const max = this.maxAmmo(w.id);
-      ctx.fillStyle = s.ammo / max < 0.25 ? "#ff4a5a" : rc;
-      ctx.fillRect(262, by + 15, Math.round(108 * (s.ammo / max)), 5);
-      label = `${s.ammo}`;
-    } else {
-      ctx.fillStyle = rc;
-      ctx.fillRect(262, by + 15, 108, 5);
-    }
-    this.text(label, 378, by + 6, "#e8f0f8", 9, "right");
-    this.text("TAP SWAP", 132, by + 20, "#4a5263", 5);
   }
 
   private drawBanner() {
@@ -4307,19 +3301,22 @@ export class Engine {
     const t = b.max - b.t;
     const alpha = Math.min(1, b.t * 2.5, t * 6);
     ctx.globalAlpha = alpha;
-    const y = 92;
+    const y = A.y + 62;
+    // Runs the full width of the screen, past the arena on both sides.
+    const x0 = -this.view.ox;
+    const w = this.view.w;
     ctx.fillStyle = "rgba(6,7,12,0.88)";
-    ctx.fillRect(0, y, W, 46);
+    ctx.fillRect(x0, y, w, 46);
     if (b.color === "#ff3355") {
-      for (let x = -20 + ((this.time * 40) % 20); x < W; x += 20) {
-        ctx.fillStyle = "rgba(255,51,85,0.25)";
+      ctx.fillStyle = "rgba(255,51,85,0.25)";
+      for (let x = x0 - 20 + ((this.time * 40) % 20); x < x0 + w; x += 20) {
         ctx.fillRect(Math.round(x), y, 8, 3);
         ctx.fillRect(Math.round(x) + 6, y + 43, 8, 3);
       }
     }
     ctx.fillStyle = b.color;
-    ctx.fillRect(0, y, W, 1);
-    ctx.fillRect(0, y + 45, W, 1);
+    ctx.fillRect(x0, y, w, 1);
+    ctx.fillRect(x0, y + 45, w, 1);
     const slide = Math.max(0, 1 - t * 5) * 40;
     const flicker = b.color === "#ff3355" && Math.floor(this.time * 8) % 2 === 0 ? "#ffffff" : b.color;
     this.text(b.text, W / 2 - slide, y + 8, flicker, 18, "center");

@@ -1,190 +1,141 @@
+import { Music, type TrackName } from "./music";
+
 export type SfxName =
   | "pistol" | "smg" | "shotgun" | "plasma" | "cryo" | "flame" | "saw" | "chain"
   | "rocket" | "katana" | "rail" | "railCharge" | "blackhole" | "explosion"
   | "bigExplosion" | "hit" | "crit" | "block" | "kill" | "hurt" | "pickup"
   | "weapon" | "legendary" | "upgrade" | "alarm" | "dash" | "overdrive" | "drone"
   | "phase" | "freeze" | "overheat" | "switch" | "select" | "laser" | "enemyShot"
-  | "teleport" | "waveClear" | "gameOver" | "empty" | "fuse" | "shieldBreak";
+  | "teleport" | "waveClear" | "gameOver" | "empty" | "fuse" | "shieldBreak"
+  | "burst" | "revolver" | "grenade" | "needler" | "swarm" | "prism" | "vulcan" | "meteor"
+  | "shockwave" | "barrier" | "blink" | "victory";
 
 const THROTTLE: Partial<Record<SfxName, number>> = {
   flame: 0.07, hit: 0.045, drone: 0.08, smg: 0.05, block: 0.06, kill: 0.04,
-  explosion: 0.05, enemyShot: 0.05, crit: 0.05, laser: 0.1,
+  explosion: 0.05, enemyShot: 0.05, crit: 0.05, laser: 0.1, prism: 0.09, vulcan: 0.05, needler: 0.06,
 };
 
-/* Minor / dorian flavour per stage so each arena has its own mood. */
-const SCALES: Record<string, number[]> = {
-  foundry: [0, 3, 5, 7, 10],
-  cryo: [0, 2, 3, 7, 9],
-  magma: [0, 1, 5, 7, 8],
-  biolab: [0, 2, 3, 5, 7],
-  spire: [0, 4, 7, 11, 14],
-  voidrift: [0, 1, 6, 7, 10],
-};
+/** The end of a tap is what counts as a gesture on phones; pointerdown and touchstart do not. */
+const GESTURES = ["pointerup", "touchend", "mousedown", "click", "keydown"] as const;
+const VOLUME = 0.55;
 
-/**
- * Procedural chiptune loop. Scheduling happens from the engine's frame loop
- * (never setInterval), so there is no extra timer to clean up.
- */
-export class Music {
-  on: boolean;
-  private ctx: AudioContext | null = null;
-  private master: GainNode | null = null;
-  private stage = "foundry";
-  private step = 0;
-  private nextAt = 0;
-  private bpm = 104;
-
-  constructor(on: boolean) {
-    this.on = on;
-  }
-
-  unlock() {
-    if (!this.on) return;
-    try {
-      if (!this.ctx) {
-        const Ctor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!Ctor) return;
-        this.ctx = new Ctor();
-        this.master = this.ctx.createGain();
-        this.master.gain.value = 0.16;
-        this.master.connect(this.ctx.destination);
-        this.nextAt = this.ctx.currentTime + 0.05;
-      }
-      if (this.ctx.state === "suspended") void this.ctx.resume();
-    } catch {
-      this.ctx = null;
-    }
-  }
-
-  setStage(id: string) {
-    this.stage = id;
-  }
-
-  toggle() {
-    this.on = !this.on;
-    if (this.on) this.unlock();
-    else if (this.master && this.ctx) this.master.gain.value = 0;
-  }
-
-  close() {
-    if (this.ctx) void this.ctx.close().catch(() => undefined);
-    this.ctx = null;
-  }
-
-  /** Called every frame; schedules notes up to 120ms ahead of the clock. */
-  tick() {
-    if (!this.on) return;
-    this.unlock();
-    if (!this.ctx || !this.master) return;
-    const spb = 60 / this.bpm / 2; // 16th notes
-    const scale = SCALES[this.stage] ?? SCALES.foundry;
-    const root = this.stage === "magma" ? 87 : this.stage === "voidrift" ? 92 : 110;
-    let guard = 0;
-    while (this.nextAt < this.ctx.currentTime + 0.12 && guard++ < 16) {
-      const s = this.step;
-      const t = this.nextAt;
-      const beat = s % 8;
-      // Bass pulse every beat, arpeggio on the scale, hat on odd 16ths.
-      if (beat === 0 || beat === 4) {
-        this.note(root / 2, t, 0.16, "triangle", 0.5, scale[(s / 4 | 0) % scale.length]);
-      }
-      if (s % 2 === 0) {
-        const deg = scale[(s / 2 | 0) % scale.length];
-        this.note(root * 2, t, 0.09, "square", 0.22, deg);
-      }
-      if (s % 8 === 6) this.note(root * 3, t, 0.05, "square", 0.12, scale[2]);
-      this.step = (s + 1) % 64;
-      this.nextAt += spb;
-    }
-  }
-
-  private note(base: number, t: number, dur: number, type: OscillatorType, vol: number, semis: number) {
-    if (!this.ctx || !this.master) return;
-    try {
-      const f = base * Math.pow(2, semis / 12);
-      const o = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      o.type = type;
-      o.frequency.setValueAtTime(f, t);
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(vol, t + 0.01);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-      o.connect(g);
-      g.connect(this.master);
-      o.start(t);
-      o.stop(t + dur + 0.02);
-    } catch {
-      /* music is cosmetic */
-    }
-  }
+export interface Mix {
+  music: boolean;
+  musicVolume: number;
+  sfx: boolean;
+  sfxVolume: number;
 }
 
 export class Sfx {
+  /** False while quick-muted. The music and effects switches live in `mix` and are not affected. */
   enabled: boolean;
+  private mix: Mix = { music: true, musicVolume: 0.5, sfx: true, sfxVolume: 0.8 };
+  private effects: GainNode | null = null;
+  private band: GainNode | null = null;
+  private music = new Music();
+  private ducked = false;
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
   private last = new Map<SfxName, number>();
+  private waiting: { name: SfxName; at: number } | null = null;
 
   constructor(enabled: boolean) {
     this.enabled = enabled;
+    // Listening on window in the capture phase means the very first tap unlocks sound, wherever it
+    // lands. The listeners stay: phones re-lock audio after calls and app switches.
+    for (const type of GESTURES) window.addEventListener(type, this.unlock, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", this.onVisibility);
   }
 
-  unlock() {
-    if (!this.enabled) return;
+  /** Creates or resumes the audio context. Free to call often: it returns at once when running. */
+  unlock = () => {
+    if (!this.enabled || document.hidden || this.ctx?.state === "running") return;
+    // Creating a context before any gesture only earns a browser warning and a blocked context.
+    if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
     try {
-      if (!this.ctx) {
-        const Ctor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!Ctor) return;
-        this.ctx = new Ctor();
-        this.master = this.ctx.createGain();
-        this.master.gain.value = 0.55;
-        this.master.connect(this.ctx.destination);
-        const len = Math.floor(this.ctx.sampleRate * 1);
-        this.noise = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-        const data = this.noise.getChannelData(0);
-        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-      }
-      if (this.ctx.state === "suspended") void this.ctx.resume();
-      this.prime();
+      const ctx = this.ctx ?? this.createContext();
+      if (!ctx) return;
+      // iOS opens the speaker only once a sound has been started inside the gesture itself.
+      const silence = ctx.createBufferSource();
+      silence.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+      silence.connect(ctx.destination);
+      silence.start();
+      ctx.resume().then(this.playWaiting, () => undefined);
     } catch {
       this.ctx = null;
     }
-  }
+  };
 
   setEnabled(value: boolean) {
     this.enabled = value;
+    if (this.master) this.master.gain.value = value ? VOLUME : 0;
     if (value) this.unlock();
   }
 
+  setMix(mix: Mix) {
+    this.mix = mix;
+    this.applyMix();
+  }
+
+  /** Called every frame; keeps the right track playing. Quieter while a menu covers the game. */
+  tick(track: TrackName, key: number, ducked: boolean) {
+    if (ducked !== this.ducked) {
+      this.ducked = ducked;
+      this.applyMix();
+    }
+    if (!this.enabled || !this.mix.music || this.ctx?.state !== "running" || !this.band || !this.noise) return;
+    this.music.tick(this.ctx, this.band, this.noise, track, key);
+  }
+
+  private applyMix() {
+    const { music, musicVolume, sfx, sfxVolume } = this.mix;
+    if (this.effects) this.effects.gain.value = sfx ? sfxVolume * 1.25 : 0;
+    if (this.band) this.band.gain.value = music ? musicVolume * (this.ducked ? 0.45 : 1) : 0;
+  }
+
   close() {
+    for (const type of GESTURES) window.removeEventListener(type, this.unlock, { capture: true });
+    document.removeEventListener("visibilitychange", this.onVisibility);
     if (this.ctx) void this.ctx.close().catch(() => undefined);
     this.ctx = null;
   }
 
-  /** iOS needs one inaudible buffer played inside the gesture to enable sound. */
-  private prime() {
-    if (!this.ctx || !this.master) return;
-    try {
-      const buf = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
-      const src = this.ctx.createBufferSource();
-      const g = this.ctx.createGain();
-      g.gain.value = 0;
-      src.buffer = buf;
-      src.connect(g);
-      g.connect(this.master);
-      src.start(0);
-    } catch {
-      /* priming is best-effort */
-    }
+  private createContext() {
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    const ctx = new Ctor();
+    this.master = ctx.createGain();
+    this.master.gain.value = VOLUME;
+    this.master.connect(ctx.destination);
+    this.effects = ctx.createGain();
+    this.effects.connect(this.master);
+    this.band = ctx.createGain();
+    this.band.connect(this.master);
+    this.applyMix();
+    this.noise = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const data = this.noise.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    this.ctx = ctx;
+    return ctx;
   }
 
+  /** Nothing should ring out (or drain the battery) while the app is in the background. */
+  private onVisibility = () => {
+    if (document.hidden) void this.ctx?.suspend().catch(() => undefined);
+    else void this.ctx?.resume().catch(() => undefined);
+  };
+
+  private playWaiting = () => {
+    const sound = this.waiting;
+    this.waiting = null;
+    if (sound && this.ctx?.state === "running" && performance.now() - sound.at < 500) this.play(sound.name);
+  };
+
   private tone(f: number, dur: number, type: OscillatorType, vol: number, end?: number, delay = 0) {
-    if (!this.ctx || !this.master) return;
+    if (!this.ctx || !this.effects) return;
     const t = this.ctx.currentTime + delay;
     const o = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -194,13 +145,13 @@ export class Sfx {
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     o.connect(g);
-    g.connect(this.master);
+    g.connect(this.effects);
     o.start(t);
     o.stop(t + dur + 0.02);
   }
 
   private hiss(dur: number, vol: number, f1: number, f2: number, delay = 0) {
-    if (!this.ctx || !this.master || !this.noise) return;
+    if (!this.ctx || !this.effects || !this.noise) return;
     const t = this.ctx.currentTime + delay;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noise;
@@ -213,7 +164,7 @@ export class Sfx {
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     src.connect(filter);
     filter.connect(g);
-    g.connect(this.master);
+    g.connect(this.effects);
     src.start(t, Math.random() * 0.5);
     src.stop(t + dur + 0.02);
   }
@@ -223,9 +174,14 @@ export class Sfx {
   }
 
   play(name: SfxName) {
-    if (!this.enabled) return;
-    this.unlock();
-    if (!this.ctx) return;
+    // Checking hidden matters: the click played by auto-pause would otherwise wake the suspended audio.
+    if (!this.enabled || !this.mix.sfx || document.hidden) return;
+    if (this.ctx?.state !== "running") {
+      // Still unlocking: keep only the newest sound, so the first tap is heard without a backlog.
+      this.waiting = { name, at: performance.now() };
+      this.unlock();
+      return;
+    }
     const now = this.ctx.currentTime;
     const gap = THROTTLE[name] ?? 0.025;
     const prev = this.last.get(name) ?? -1;
@@ -246,6 +202,18 @@ export class Sfx {
         case "rail": this.tone(1800, 0.35, "sawtooth", 0.07, 100); this.hiss(0.25, 0.16, 3200, 400); break;
         case "railCharge": this.tone(200, 0.35, "square", 0.025, 1300); break;
         case "blackhole": this.tone(320, 0.5, "sine", 0.09, 55); this.tone(160, 0.5, "sawtooth", 0.03, 40); break;
+        case "burst": for (let i = 0; i < 3; i++) this.tone(760, 0.05, "square", 0.036, 260, i * 0.035); break;
+        case "revolver": this.hiss(0.16, 0.22, 2600, 300); this.tone(190, 0.14, "square", 0.07, 60); break;
+        case "grenade": this.tone(240, 0.12, "triangle", 0.12, 90); this.hiss(0.08, 0.08, 900, 300); break;
+        case "needler": this.tone(1900, 0.045, "triangle", 0.035, 1100); break;
+        case "swarm": for (let i = 0; i < 3; i++) this.hiss(0.18, 0.07, 1800, 500, i * 0.05); this.tone(420, 0.2, "sawtooth", 0.03, 900); break;
+        case "prism": this.tone(620, 0.11, "sawtooth", 0.022, 640); this.tone(1240, 0.11, "sine", 0.02, 1280); break;
+        case "vulcan": this.hiss(0.05, 0.1, 2400, 700); this.tone(300, 0.04, "square", 0.03, 140); break;
+        case "meteor": this.tone(1500, 0.55, "sawtooth", 0.03, 160); this.hiss(0.55, 0.06, 600, 2600); break;
+        case "shockwave": this.hiss(0.5, 0.3, 2400, 90); this.tone(700, 0.4, "sine", 0.12, 60); break;
+        case "barrier": this.tone(330, 0.3, "triangle", 0.07, 660); this.tone(495, 0.35, "triangle", 0.05, 990, 0.06); break;
+        case "blink": this.tone(300, 0.1, "square", 0.035, 2200); this.hiss(0.12, 0.13, 7000, 1500, 0.05); break;
+        case "victory": this.arp([523, 659, 784, 1046, 784, 1046, 1318, 1568], 0.1, "square", 0.05, 0.2); this.arp([262, 392, 523], 0.26, "triangle", 0.07, 0.5); break;
         case "explosion": this.hiss(0.45, 0.35, 1300, 80); this.tone(110, 0.35, "sine", 0.12, 40); break;
         case "bigExplosion": this.hiss(0.9, 0.45, 1600, 50); this.tone(80, 0.8, "sine", 0.18, 28); break;
         case "hit": this.tone(320, 0.03, "square", 0.018, 200); break;

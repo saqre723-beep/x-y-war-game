@@ -1,29 +1,24 @@
 import { useEffect, useRef } from "react";
-import { PIXEL_FONT } from "../game/sprites";
+import { drawPixelText, measurePixelText, PIXEL_FONT, pixelTextHeight } from "../game/pixelFont";
 
-/** Draws a cached procedural sprite canvas at an integer scale. */
-export function SpriteCanvas({
-  source,
-  scale,
-  className,
-}: {
-  source: HTMLCanvasElement;
-  scale: number;
-  className?: string;
-}) {
+/** Shows a sprite. `scale` sets a fixed size; without it the size comes from CSS. */
+export function SpriteCanvas({ source, scale, className = "" }: { source: HTMLCanvasElement; scale?: number; className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
-    const c = ref.current;
-    if (!c) return;
-    c.width = source.width * scale;
-    c.height = source.height * scale;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, c.width, c.height);
-    ctx.drawImage(source, 0, 0, c.width, c.height);
-  }, [source, scale]);
-  return <canvas ref={ref} className={`pixelated ${className ?? ""}`} aria-hidden="true" />;
+    const canvas = ref.current;
+    if (!canvas) return;
+    canvas.width = source.width;
+    canvas.height = source.height;
+    canvas.getContext("2d")?.drawImage(source, 0, 0);
+  }, [source]);
+  return (
+    <canvas
+      ref={ref}
+      className={`pixelated ${className}`}
+      style={scale ? { width: source.width * scale, height: source.height * scale } : undefined}
+      aria-hidden="true"
+    />
+  );
 }
 
 /** Big glowing bitmap-font heading rendered with crisp canvas pixels. */
@@ -86,4 +81,30 @@ export function PixelText({
     });
   }, [text, scale, colors, glow]);
   return <canvas ref={ref} className={`pixelated ${className ?? ""}`} role="img" aria-label={label ?? text} />;
+}
+
+/**
+ * Bitmap-font label. Unlike page text it ignores the phone's font-size setting, so it never overflows.
+ * CSS can resize every label in an area by setting `--px` (screen pixels per font pixel).
+ */
+export function PixelLabel({ text, color, scale = 1.5 }: { text: string; color: string; scale?: number }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const width = measurePixelText(text, 8) + 1;
+  const height = pixelTextHeight(8) + 1;
+  useEffect(() => {
+    const ctx = ref.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    drawPixelText(ctx, text, 0, 0, color, 8);
+  }, [text, color, width, height]);
+  return (
+    <canvas
+      ref={ref}
+      width={width}
+      height={height}
+      className="pixelated"
+      style={{ width: `calc(${width}px * var(--px, ${scale}))`, height: `calc(${height}px * var(--px, ${scale}))` }}
+      aria-hidden="true"
+    />
+  );
 }
